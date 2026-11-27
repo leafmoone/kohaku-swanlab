@@ -1,0 +1,34 @@
+name: kohaku-swanlab
+version: 0.1.0
+framework: ">=2.2.0,<3.0.0"
+license: MIT
+author: leafmoone
+description: Read-only SwanLab experiment visualization and training diagnostics.
+repository: https://github.com/leafmoone/kohaku-swanlab
+ui:
+  sdk: ">=1.2,<2"
+  root: ui
+  entry: ui/index.js
+  styles: [ui/style.css]
+  i18n: { en: ui/i18n/en.json, zh-CN: ui/i18n/zh-CN.json, zh-TW: ui/i18n/zh-TW.json }
+  handler: kohaku_swanlab.ui_owner:PackageUI
+  api: kohaku_swanlab.api:router
+  contributes:
+    - { id: swanlab-studio, kind: tab, title: 'i18n:nav.studio', label: SwanLab Studio, icon: activity, order: 45 }
+    - { id: swanlab-settings, kind: settings, title: 'i18n:settings.title', label: SwanLab, order: 58 }
+    - { id: swanlab-status, kind: status-item, title: 'i18n:status.title', label: SwanLab, order: 42 }
+    - { id: open-swanlab, kind: command, title: 'i18n:cmd.openStudio', label: Open SwanLab Studio, shortcut: Ctrl+Alt+W }
+    - kind: overlay
+      id: stage
+      label: SwanLab Stage
+      title: 'i18n:status.title'
+      owner: package
+      anchor: top-left
+      width: 1
+      height: 1
+      draggable: false
+      resizable: false
+      clickThrough: true
+      defaultVisible: true
+plugins:
+  - { name: swanlab, module: kohaku_swanlab.plugin, class: SwanLabPlugin }

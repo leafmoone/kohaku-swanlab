@@ -1,0 +1,626 @@
+from __future__ import annotations
+
+import re
+import time
+from collections.abc import Iterator
+from dataclasses import dataclass, field
+from hashlib import sha256
+from pathlib import PurePosixPath
+from threading import Lock
+from typing import Self
+from urllib.parse import quote, urlsplit
+
+import httpx
+
+from .analysis import Point
+from .models import (
+    Log,
+    Run,
+    Sample,
+    integer,
+    iso,
+    media_kind,
+    number,
+    obj,
+    run_state,
+    timestamp,
+)
+from .settings import SwanLabError
+
+
+@dataclass(frozen=True, slots=True)
+class Session:
+    username: str
+    sid: str = field(repr=False)
+    expires: float
+
+
+_SESSIONS: dict[tuple[str, str, str], Session] = {}
+_LOCK = Lock()
+
+
+def _list(value, *fields: str) -> list:
+    if isinstance(value, list):
+        return value
+    row = obj(value)
+    for key in (*fields, "list", "items", "results"):
+        if isinstance(row.get(key), list):
+            return row[key]
+    return []
+
+
+def _segment(value: str) -> str:
+    if (
+        not value
+        or value in (".", "..")
+        or any(c in value for c in ("/", "\\", "\x00"))
+    ):
+        raise SwanLabError("Invalid SwanLab project or run identifier")
+    return quote(value, safe="")
+
+
+def _http_url(value) -> str:
+    if isinstance(value, str):
+        try:
+            parts = urlsplit(value)
+            if (
+                parts.scheme in ("https", "http")
+                and parts.hostname
+                and parts.username is None
+            ):
+                return value
+        except ValueError:
+            return ""
+    return ""
+
+
+class CloudClient:
+    def __init__(
+        self,
+        host: str,
+        key: str,
+        scope_key: str,
+        transport: httpx.BaseTransport | None = None,
+    ):
+        self._key = key
+        self._cache_key = (scope_key, host, sha256(key.encode()).hexdigest())
+        self._http = httpx.Client(
+            base_url=host,
+            timeout=8,
+            follow_redirects=False,
+            trust_env=False,
+            transport=transport,
+        )
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *args) -> None:
+        self._http.close()
+
+    @property
+    def username(self) -> str:
+        return self.session().username
+
+    def cached_username(self) -> str:
+        with _LOCK:
+            cached = _SESSIONS.get(self._cache_key)
+        return cached.username if cached and cached.expires > time.time() else ""
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        body=None,
+        params=None,
+        headers: dict | None = None,
+    ):
+        try:
+            answer = self._http.request(
+                method, "/api" + path, json=body, params=params, headers=headers
+            )
+        except (httpx.HTTPError, ValueError):
+            raise SwanLabError("Could not reach the SwanLab API", 502) from None
+        if answer.status_code in (401, 403):
+            raise SwanLabError("SwanLab authentication or authorization failed", 403)
+        if answer.status_code in (404, 405):
+            raise SwanLabError("SwanLab resource not found", 404)
+        if answer.status_code in (400, 422):
+            raise SwanLabError(
+                "SwanLab rejected the request parameters", answer.status_code
+            )
+        if not answer.is_success:
+            raise SwanLabError(f"SwanLab API returned HTTP {answer.status_code}", 502)
+        if answer.status_code == 204 or not answer.content:
+            return None
+        try:
+            result = answer.json()
+        except ValueError:
+            raise SwanLabError(
+                "SwanLab returned an invalid JSON response", 502
+            ) from None
+        if isinstance(result, dict):
+            if result.get("ok") is False or result.get("success") is False:
+                raise SwanLabError("SwanLab rejected the request", 502)
+            if "data" in result and (
+                set(result)
+                <= {"data", "code", "msg", "message", "ok", "success", "errors"}
+                or isinstance(result.get("code"), (int, str))
+            ):
+                return result["data"]
+        return result
+
+    def session(self, force: bool = False, remember: bool = True) -> Session:
+        if not self._key:
+            raise SwanLabError("Set a SwanLab API key before connecting", 400)
+        now = time.time()
+        with _LOCK:
+            cached = _SESSIONS.get(self._cache_key)
+            if cached and not force and cached.expires > now + 15:
+                return cached
+        data = obj(
+            self._request(
+                "POST", "/login/api_key", headers={"authorization": self._key}
+            )
+        )
+        username = obj(data.get("userInfo")).get("username") or data.get("username")
+        sid = data.get("sid")
+        if (
+            not isinstance(sid, str)
+            or not re.fullmatch(r"[A-Za-z0-9._~+/%=:-]+", sid)
+            or not isinstance(username, str)
+            or not username
+        ):
+            raise SwanLabError("SwanLab did not return a valid session", 502)
+        expires = timestamp(data.get("expiredAt")) or now + 300
+        result = Session(username, sid, expires)
+        if not remember:
+            return result
+        with _LOCK:
+            for cache_key, entry in tuple(_SESSIONS.items()):
+                if entry.expires <= now or (
+                    cache_key[0] == self._cache_key[0] and cache_key != self._cache_key
+                ):
+                    del _SESSIONS[cache_key]
+            if len(_SESSIONS) >= 128:
+                del _SESSIONS[next(iter(_SESSIONS))]
+            _SESSIONS[self._cache_key] = result
+        return result
+
+    def request(self, method: str, path: str, *, body=None, params=None):
+        session = self.session()
+        try:
+            return self._request(
+                method,
+                path,
+                body=body,
+                params=params,
+                headers={"Cookie": f"sid={session.sid}"},
+            )
+        except SwanLabError as exc:
+            if exc.status != 403:
+                raise
+        session = self.session(force=True)
+        return self._request(
+            method,
+            path,
+            body=body,
+            params=params,
+            headers={"Cookie": f"sid={session.sid}"},
+        )
+
+    def _paged(self, path: str, limit: int, *keys: str) -> Iterator[dict]:
+        remaining, page, size = limit, 1, min(50, limit)
+        while remaining > 0:
+            payload = self.request("GET", path, params={"page": page, "size": size})
+            rows = _list(payload, *keys)
+            for row in rows[:remaining]:
+                if isinstance(row, dict):
+                    yield row
+            remaining -= len(rows)
+            result = obj(payload)
+            total = integer(result.get("total"))
+            pages = integer(result.get("pages"))
+            if (
+                len(rows) < size
+                or isinstance(payload, list)
+                or (total is not None and page * size >= total)
+                or (pages is not None and page >= pages)
+            ):
+                break
+            page += 1
+
+    def projects(self) -> list[dict]:
+        username = self.username
+        items = []
+        for row in self._paged(f"/project/{_segment(username)}", 250, "projects"):
+            name = row.get("name") or row.get("slug")
+            if not name:
+                continue
+            raw_path = str(row.get("path") or name)
+            path = raw_path.strip("/").split("/")[-1]
+            items.append(
+                {
+                    "id": path,
+                    "name": str(name),
+                    "source": "cloud",
+                    "path": f"{username}/{path}",
+                    "run_count": integer(
+                        row.get("runCount", obj(row.get("_count")).get("experiments")),
+                        0,
+                    ),
+                    "running_count": integer(row.get("runningCount"), 0),
+                    "alert_count": integer(row.get("alertCount"), 0),
+                    "updated_at": iso(row.get("updatedAt", row.get("createdAt"))),
+                }
+            )
+        return items
+
+    def project_path(self, project: str) -> str:
+        username = self.username
+        if project.startswith(f"{username}/"):
+            project = project[len(username) + 1 :]
+        return f"/project/{_segment(username)}/{_segment(project)}"
+
+    def project(self, project: str) -> tuple[str, str]:
+        path = self.project_path(project)
+        data = obj(self.request("GET", path))
+        project_id = data.get("cuid", data.get("id", data.get("projectId")))
+        if not project_id:
+            raise SwanLabError("SwanLab returned a project without an identifier", 502)
+        return path, str(project_id)
+
+    def run_refs(self, project: str, limit: int) -> tuple[str, list[dict]]:
+        path, project_id = self.project(project)
+        return project_id, list(
+            self._paged(f"{path}/runs", limit, "runs", "experiments")
+        )
+
+    def run_ref(self, project: str, run_id: str) -> tuple[str, dict]:
+        path, project_id = self.project(project)
+        return project_id, self.run_at(path, run_id)
+
+    def run_at(self, project_path: str, run_id: str) -> dict:
+        data = obj(self.request("GET", f"{project_path}/runs/{_segment(run_id)}"))
+        if not data:
+            raise SwanLabError("SwanLab run not found", 404)
+        return data if self.run_id(data) else data | {"run_id": run_id}
+
+    @staticmethod
+    def run_id(raw: dict) -> str:
+        return str(
+            raw.get("cuid")
+            or raw.get("run_id")
+            or raw.get("runId")
+            or raw.get("id")
+            or raw.get("slug")
+            or ""
+        )
+
+    def ref(self, project_id: str, raw: dict) -> dict:
+        started = timestamp(raw.get("createdAt", raw.get("created_at")))
+        result = {
+            "projectId": project_id,
+            "experimentId": self.run_id(raw),
+            "createdAt": int(started * 1000) if started is not None else 0,
+        }
+        result.update(
+            {key: raw[key] for key in ("rootProId", "rootExpId") if raw.get(key)}
+        )
+        return result
+
+    def keys(self, project_id: str, raw: dict, kind: str) -> list[str]:
+        ref = self.ref(project_id, raw)
+        try:
+            payload = self.request(
+                "POST", f"/house/metrics/{kind}/keys", body=ref | {"experiments": [ref]}
+            )
+        except SwanLabError as exc:
+            if exc.status != 404:
+                raise
+            # Newer SwanLab releases expose the same key inventory through columns.
+            columns = self._paged(
+                f"/experiment/{_segment(ref['experimentId'])}/column", 1000, "columns"
+            )
+            column_types = (
+                {"FLOAT", "SCALAR", "NUMBER", "INT"}
+                if kind == "scalar"
+                else {"IMAGE", "AUDIO", "STRING", "TEXT"}
+            )
+            payload = [
+                entry
+                for entry in columns
+                if str(entry.get("type", "")).upper() in column_types
+            ]
+        if isinstance(payload, dict) and ref["experimentId"] in payload:
+            payload = payload[ref["experimentId"]]
+        names = []
+        for row in _list(payload, "keys", "columns"):
+            key = (
+                row
+                if isinstance(row, str)
+                else obj(row).get("key") or obj(row).get("name")
+            )
+            if isinstance(key, str) and key:
+                names.append(key)
+        return sorted(set(names))
+
+    def summaries(self, project_id: str, rows: list[dict]) -> dict:
+        if not rows:
+            return {}
+        return obj(
+            self.request(
+                "POST",
+                "/house/metrics/summaries",
+                body={"experiments": [self.ref(project_id, row) for row in rows]},
+            )
+        )
+
+    def _columns(self, project_id: str, raw: dict, keys: list[str]) -> dict:
+        ref = self.ref(project_id, raw)
+        ref.pop("projectId")
+        return {
+            "projectId": project_id,
+            "columns": [ref | {"key": key} for key in keys],
+        }
+
+    def series(
+        self, project_id: str, raw: dict, keys: list[str]
+    ) -> dict[str, tuple[Point, ...]]:
+        if not keys:
+            return {}
+        payload = self.request(
+            "POST",
+            "/house/metrics/scalar",
+            body=self._columns(project_id, raw, keys)
+            | {
+                "xType": "step",
+                "range": [0, 0],
+                "num": 1500,
+            },
+        )
+        return {
+            key: _points(rows) for key, rows in _series_by_key(payload, keys).items()
+        }
+
+    def samples(
+        self, project_id: str, raw: dict, key: str, step: int | None
+    ) -> tuple[list[int], int | None, list[Sample]]:
+        body = self._columns(project_id, raw, [key])
+        try:
+            available = self.request("POST", "/house/metrics/media", body=body)
+        except SwanLabError as exc:
+            if exc.status not in (400, 404, 422):
+                raise
+            available = None
+        buckets = _media_buckets(available, key)
+        if not buckets or len(buckets) == 1:
+            # Newer House versions split all-step and one-step queries.
+            try:
+                available = self.request("POST", "/house/metrics/f_media", body=body)
+                for available_step, entries in _media_buckets(available, key).items():
+                    if entries or available_step not in buckets:
+                        buckets[available_step] = entries
+            except SwanLabError as exc:
+                if exc.status != 404:
+                    raise
+        steps = sorted(buckets)
+        if step is None:
+            current = steps[-1] if steps else None
+        else:
+            current = min(steps, key=lambda s: abs(s - step), default=step)
+        if current is None:
+            return steps, None, []
+        items = buckets.get(current, [])
+        if not items:
+            try:
+                single = self.request(
+                    "POST", "/house/metrics/media", body=body | {"step": current}
+                )
+                items = _media_buckets(single, key, current).get(current, [])
+            except SwanLabError as exc:
+                if exc.status != 404:
+                    raise
+            if items and current not in steps:
+                steps = sorted(set(steps) | {current})
+        if current not in steps:
+            return steps, None, []
+        paths = list(
+            dict.fromkeys(
+                path
+                for item in items
+                if (path := _media_path(item)) and not _http_url(path)
+            )
+        )
+        urls = {}
+        if paths:
+            reply = self.request(
+                "POST",
+                "/resources/presigned/get",
+                body={"prefix": f"{project_id}/{self.run_id(raw)}", "paths": paths},
+            )
+            values = obj(reply).get("urls", reply)
+            urls = (
+                obj(values)
+                if isinstance(values, dict)
+                else dict(zip(paths, _list(values)))
+            )
+        result = []
+        for item in items:
+            path = _media_path(item)
+            filename = str(
+                item.get("filename")
+                or PurePosixPath(urlsplit(path).path).name
+                or "sample"
+            )
+            kind = str(item.get("kind", item.get("type", ""))).lower()
+            kind = kind if kind in ("image", "audio", "text") else media_kind(filename)
+            url = _http_url(urls.get(path) or item.get("url") or path)
+            text = str(item.get("text") or "")
+            if kind and (url or text):
+                result.append(
+                    Sample(
+                        kind, filename, str(item.get("caption") or ""), text, "", url
+                    )
+                )
+        return steps, current, result
+
+    def logs(
+        self, project_id: str, raw: dict, level: str, tail: int
+    ) -> tuple[int, tuple[Log, ...]]:
+        params = self.ref(project_id, raw) | {
+            "level": level,
+            "size": min(max(tail, 1), 1000),
+            "epoch": 0,
+        }
+        response = self.request("GET", "/house/metrics/log", params=params)
+        rows = _list(response, "logs", "lines")
+        total = integer(
+            obj(response).get("count", obj(response).get("total_lines")), len(rows)
+        )
+        if (
+            total > len(rows)
+            and rows
+            and all(
+                isinstance(r, dict) and integer(r.get("epoch")) is not None
+                for r in rows
+            )
+        ):
+            latest = self.request(
+                "GET",
+                "/house/metrics/log",
+                params=params | {"epoch": max(0, total - tail)},
+            )
+            rows = _list(latest, "logs", "lines") or rows
+        lines = []
+        for raw_line in rows:
+            row = obj(raw_line)
+            severity = str(row.get("level") or "INFO").upper()
+            severity = (
+                "ERROR" if severity in ("ERROR", "FATAL", "CRITICAL", "1") else severity
+            )
+            if level == "ALL" or severity == level:
+                lines.append(
+                    Log(
+                        str(
+                            row.get("message", row.get("line", "")) if row else raw_line
+                        ),
+                        severity,
+                        timestamp(row.get("timestamp")),
+                    )
+                )
+        return total, tuple(lines[-tail:])
+
+    def to_run(
+        self, project: str, raw: dict, summary: dict, series: dict, media: dict
+    ) -> Run:
+        run_id = self.run_id(raw)
+        profile = obj(raw.get("profile"))
+        state = run_state(raw.get("state", raw.get("status")))
+        steps = [
+            step
+            for entry in summary.values()
+            if (step := integer(obj(entry).get("step"))) is not None
+        ]
+        return Run(
+            run_id,
+            str(raw.get("name") or run_id),
+            project,
+            state,
+            iso(raw.get("createdAt", raw.get("created_at"))),
+            iso(raw.get("finishedAt", raw.get("finished_at"))),
+            iso(raw.get("updatedAt", raw.get("createdAt"))),
+            config=obj(profile.get("config", raw.get("config"))),
+            metadata=obj(profile.get("metadata", raw.get("metadata"))),
+            summary=summary,
+            series=series,
+            media=media,
+            step=max(
+                steps + [integer(raw.get("latestStep", raw.get("latest_step")), -1)],
+                default=-1,
+            )
+            if steps
+            else integer(raw.get("latestStep", raw.get("latest_step"))),
+        )
+
+
+def _series_by_key(payload, keys: list[str]) -> dict:
+    data = obj(payload)
+    if any(key in data for key in keys):
+        return {key: _list(data.get(key), "metrics", "points", "data") for key in keys}
+    rows = _list(payload, "metrics", "curves", "series", "columns", "points")
+    result = {}
+    for row in rows:
+        entry = obj(row)
+        key = entry.get("key") or entry.get("name")
+        if key in keys:
+            result[key] = _list(entry, "metrics", "points", "data")
+    if not result and len(keys) == 1:
+        if not rows and isinstance(data.get("data"), list):
+            rows = data["data"]
+        result[keys[0]] = rows
+    return result
+
+
+def _points(rows: list) -> tuple[Point, ...]:
+    result = {}
+    for row in rows:
+        if isinstance(row, (list, tuple)) and len(row) >= 2:
+            row = {
+                "step": row[0],
+                "value": row[1],
+                "timestamp": row[2] if len(row) > 2 else None,
+            }
+        entry = obj(row)
+        step = integer(entry.get("step", entry.get("index")))
+        value_field = "value" if "value" in entry else "data"
+        value = number(entry.get(value_field))
+        if step is not None and value_field in entry:
+            if value is None and entry[value_field] is None:
+                value = float("nan")
+            if value is not None:
+                result[step] = Point(
+                    step, value, timestamp(entry.get("timestamp", entry.get("time")))
+                )
+    return tuple(result[k] for k in sorted(result))
+
+
+def _media_buckets(
+    payload, key: str, fallback_step: int | None = None
+) -> dict[int, list[dict]]:
+    data = obj(payload)
+    steps = data.get("available_steps", data.get("steps", []))
+    result = {step: [] for value in steps or [] if (step := integer(value)) is not None}
+    rows = _list(payload, "metrics", "items")
+    if key in data:
+        rows = _list(data[key], "metrics", "items")
+    for row in rows:
+        entry = obj(row)
+        if entry.get("key") not in (None, key):
+            continue
+        if isinstance(entry.get("metrics"), list):
+            result.update(_media_buckets(entry, key, fallback_step))
+            continue
+        step = integer(
+            entry.get("step", entry.get("index", data.get("step"))), fallback_step
+        )
+        if step is None:
+            continue
+        paths = _list(entry, "data", "items")
+        extras = _list(entry.get("more"))
+        if paths:
+            result[step] = [
+                ({"path": item} if isinstance(item, str) else obj(item))
+                | (obj(extras[i]) if i < len(extras) else {})
+                for i, item in enumerate(paths)
+            ]
+        elif _media_path(entry) or entry.get("text"):
+            result.setdefault(step, []).append(entry)
+        else:
+            result.setdefault(step, [])
+    return result
+
+
+def _media_path(item: dict) -> str:
+    return str(item.get("path") or item.get("url") or item.get("filename") or "")
