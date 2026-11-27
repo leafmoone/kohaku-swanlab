@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import logging
 import re
 import time
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from hashlib import sha256
 from pathlib import PurePosixPath
@@ -35,8 +36,15 @@ class Session:
     expires: float
 
 
+LOG = logging.getLogger(__name__)
 _SESSIONS: dict[tuple[str, str, str], Session] = {}
 _LOCK = Lock()
+_MAX_METRIC_KEY_BATCH_SIZE = 4
+
+
+def scalar_metric_keys(keys: Iterable[str]) -> list[str]:
+    names = sorted(set(keys))
+    return [key for key in names if not key.startswith("__swanlab__")] or names
 
 
 def _list(value, *fields: str) -> list:
@@ -211,7 +219,7 @@ class CloudClient:
         )
 
     def _paged(self, path: str, limit: int, *keys: str) -> Iterator[dict]:
-        remaining, page, size = limit, 1, min(50, limit)
+        remaining, page, size = limit, 1, max(10, min(50, limit))
         while remaining > 0:
             payload = self.request("GET", path, params={"page": page, "size": size})
             rows = _list(payload, *keys)
@@ -303,7 +311,7 @@ class CloudClient:
         result = {
             "projectId": project_id,
             "experimentId": self.run_id(raw),
-            "createdAt": int(started * 1000) if started is not None else 0,
+            "createdAt": int(started) if started is not None else 0,
         }
         result.update(
             {key: raw[key] for key in ("rootProId", "rootExpId") if raw.get(key)}
@@ -314,7 +322,9 @@ class CloudClient:
         ref = self.ref(project_id, raw)
         try:
             payload = self.request(
-                "POST", f"/house/metrics/{kind}/keys", body=ref | {"experiments": [ref]}
+                "POST",
+                f"/house/metrics/{kind}/keys",
+                body={"experiments": [ref], "limit": 2000, "cursor": ""},
             )
         except SwanLabError as exc:
             if exc.status != 404:
@@ -344,7 +354,7 @@ class CloudClient:
             )
             if isinstance(key, str) and key:
                 names.append(key)
-        return sorted(set(names))
+        return scalar_metric_keys(names) if kind == "scalar" else sorted(set(names))
 
     def summaries(self, project_id: str, rows: list[dict]) -> dict:
         if not rows:
@@ -368,21 +378,22 @@ class CloudClient:
     def series(
         self, project_id: str, raw: dict, keys: list[str]
     ) -> dict[str, tuple[Point, ...]]:
-        if not keys:
-            return {}
-        payload = self.request(
-            "POST",
-            "/house/metrics/scalar",
-            body=self._columns(project_id, raw, keys)
-            | {
-                "xType": "step",
-                "range": [0, 0],
-                "num": 1500,
-            },
-        )
-        return {
-            key: _points(rows) for key, rows in _series_by_key(payload, keys).items()
-        }
+        series = {}
+        for offset in range(0, len(keys), _MAX_METRIC_KEY_BATCH_SIZE):
+            batch = keys[offset : offset + _MAX_METRIC_KEY_BATCH_SIZE]
+            payload = self.request(
+                "POST",
+                "/house/metrics/scalar",
+                body=self._columns(project_id, raw, batch)
+                | {"xType": "step", "range": [0, 0], "num": 1500},
+            )
+            series.update(
+                {
+                    key: _points(rows)
+                    for key, rows in _series_by_key(payload, batch).items()
+                }
+            )
+        return series
 
     def samples(
         self, project_id: str, raw: dict, key: str, step: int | None
@@ -404,7 +415,12 @@ class CloudClient:
                         buckets[available_step] = entries
             except SwanLabError as exc:
                 if exc.status != 404:
-                    raise
+                    if not buckets or exc.status not in (400, 422):
+                        raise
+                    LOG.debug(
+                        "SwanLab media inventory fallback rejected (status %s)",
+                        exc.status,
+                    )
         steps = sorted(buckets)
         if step is None:
             current = steps[-1] if steps else None
@@ -469,30 +485,19 @@ class CloudClient:
     def logs(
         self, project_id: str, raw: dict, level: str, tail: int
     ) -> tuple[int, tuple[Log, ...]]:
-        params = self.ref(project_id, raw) | {
-            "level": level,
-            "size": min(max(tail, 1), 1000),
+        ref = self.ref(project_id, raw)
+        params = {
+            key: ref[key] for key in ("projectId", "experimentId", "createdAt")
+        } | {
+            "level": "ERROR" if level == "ERROR" else "INFO",
+            "size": 1000,
             "epoch": 0,
         }
         response = self.request("GET", "/house/metrics/log", params=params)
         rows = _list(response, "logs", "lines")
-        total = integer(
-            obj(response).get("count", obj(response).get("total_lines")), len(rows)
-        )
-        if (
-            total > len(rows)
-            and rows
-            and all(
-                isinstance(r, dict) and integer(r.get("epoch")) is not None
-                for r in rows
-            )
-        ):
-            latest = self.request(
-                "GET",
-                "/house/metrics/log",
-                params=params | {"epoch": max(0, total - tail)},
-            )
-            rows = _list(latest, "logs", "lines") or rows
+        total = integer(obj(response).get("count", obj(response).get("total_lines")))
+        if total is None:
+            total = len(rows)
         lines = []
         for raw_line in rows:
             row = obj(raw_line)
@@ -518,11 +523,13 @@ class CloudClient:
         run_id = self.run_id(raw)
         profile = obj(raw.get("profile"))
         state = run_state(raw.get("state", raw.get("status")))
+        summary = {key: _summary_entry(entry) for key, entry in summary.items()}
         steps = [
-            step
-            for entry in summary.values()
-            if (step := integer(obj(entry).get("step"))) is not None
+            step for entry in summary.values() if isinstance(step := entry["step"], int)
         ]
+        latest = integer(raw.get("latestStep", raw.get("latest_step")))
+        if latest is not None:
+            steps.append(latest)
         return Run(
             run_id,
             str(raw.get("name") or run_id),
@@ -536,13 +543,24 @@ class CloudClient:
             summary=summary,
             series=series,
             media=media,
-            step=max(
-                steps + [integer(raw.get("latestStep", raw.get("latest_step")), -1)],
-                default=-1,
-            )
-            if steps
-            else integer(raw.get("latestStep", raw.get("latest_step"))),
+            step=max(steps, default=None),
         )
+
+
+def _summary_value(value) -> float | None:
+    if isinstance(value, dict):
+        value = value.get("data", value.get("value"))
+    return number(value)
+
+
+def _summary_entry(entry) -> dict[str, float | int | None]:
+    fields = obj(entry)
+    return {
+        "latest": _summary_value(fields.get("latest", fields.get("value", entry))),
+        "min": _summary_value(fields.get("min")),
+        "max": _summary_value(fields.get("max")),
+        "step": integer(fields.get("step")),
+    }
 
 
 def _series_by_key(payload, keys: list[str]) -> dict:
@@ -590,21 +608,22 @@ def _media_buckets(
     payload, key: str, fallback_step: int | None = None
 ) -> dict[int, list[dict]]:
     data = obj(payload)
-    steps = data.get("available_steps", data.get("steps", []))
-    result = {step: [] for value in steps or [] if (step := integer(value)) is not None}
+    steps = _list(data.get("available_steps", data.get("steps")))
+    result = {step: [] for value in steps if (step := integer(value)) is not None}
+    parent_step = integer(data.get("step"), fallback_step)
+    if isinstance(data.get(key), (dict, list)):
+        return result | _media_buckets(data[key], key, parent_step)
     rows = _list(payload, "metrics", "items")
-    if key in data:
-        rows = _list(data[key], "metrics", "items")
+    if not rows and isinstance(data.get("data"), list):
+        rows = [data]
     for row in rows:
         entry = obj(row)
         if entry.get("key") not in (None, key):
             continue
         if isinstance(entry.get("metrics"), list):
-            result.update(_media_buckets(entry, key, fallback_step))
+            result.update(_media_buckets(entry, key, parent_step))
             continue
-        step = integer(
-            entry.get("step", entry.get("index", data.get("step"))), fallback_step
-        )
+        step = integer(entry.get("step", entry.get("index")), parent_step)
         if step is None:
             continue
         paths = _list(entry, "data", "items")

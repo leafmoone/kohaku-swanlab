@@ -14,7 +14,7 @@ from .analysis import (
     stats,
     worst,
 )
-from .cloud_client import CloudClient
+from .cloud_client import CloudClient, scalar_metric_keys
 from .local_reader import local_media, local_runs, sample_link
 from .models import Run, Sample, clean, obj
 from .settings import (
@@ -61,13 +61,15 @@ class Service:
         return self.settings.default_source if source == "auto" else source_name(source)
 
     def projects(self, source: str) -> list[dict]:
-        if self.source(source) == "cloud":
+        if source == "cloud":
             with self.cloud() as cloud:
                 return cloud.projects()
+        if source != "auto":
+            source_name(source)
         groups: dict[str, list[Run]] = {}
         for run in self.local:
             groups.setdefault(run.project, []).append(run)
-        return [
+        projects = [
             {
                 "id": project,
                 "name": project,
@@ -80,6 +82,15 @@ class Service:
             }
             for project, runs in groups.items()
         ]
+        if source == "auto" and self.key:
+            try:
+                with self.cloud() as cloud:
+                    projects.extend(cloud.projects())
+            except SwanLabError as exc:
+                LOG.warning(
+                    "Could not list SwanLab cloud projects (status %s)", exc.status
+                )
+        return projects
 
     def local_run(self, project: str, run_id: str) -> Run:
         run = next(
@@ -109,7 +120,7 @@ class Service:
                     continue
                 summary = obj(summaries.get(rid)) or obj(row.get("summary"))
                 if overview:
-                    key = primary_key(summary)
+                    key = primary_key(scalar_metric_keys(summary))
                     series = cloud.series(project_id, row, [key]) if key else {}
                     runs.append(cloud.to_run(project, row, summary, series, {}))
                 else:
@@ -226,6 +237,13 @@ class Service:
             with self.cloud() as cloud:
                 username = cloud.cached_username()
         source = self.settings.active_source
+        if (
+            source == "local"
+            and self.settings.default_source == "local"
+            and self.key
+            and not self.local
+        ):
+            source = "cloud"
         overview = self.overview(source)
         if not username and self.key and source == "cloud":
             with self.cloud() as cloud:
@@ -329,7 +347,9 @@ def _cloud_run(
     summary: dict,
     read_series: bool,
 ) -> Run:
-    scalar = sorted(set(cloud.keys(project_id, row, "scalar")) | set(summary))
+    scalar = scalar_metric_keys(
+        set(cloud.keys(project_id, row, "scalar")) | set(summary)
+    )
     media = cloud.keys(project_id, row, "media")
     series = dict.fromkeys(scalar, ())
     if read_series:

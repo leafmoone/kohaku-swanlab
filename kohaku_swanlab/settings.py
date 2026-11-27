@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import netrc
 import os
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from threading import Lock
@@ -198,6 +198,13 @@ def load_settings(scope: Scope) -> Settings:
 def save_settings(scope: Scope, payload: dict) -> Settings:
     with _LOCK:
         settings = update_settings(load_settings(scope), payload, scope)
+        if (
+            settings.api_key
+            and key_value(payload.get("api_key", ""))
+            and payload.get("default_source") != "local"
+            and not settings.local_roots
+        ):
+            settings = replace(settings, default_source="cloud", active_source="cloud")
         path = settings_path(scope)
         temporary = None
         try:
@@ -226,6 +233,10 @@ def credentials(settings: Settings, scope: Scope) -> tuple[str, str]:
         key := os.environ.get("SWANLAB_API_KEY", "").strip()
     ):
         return key_value(key), "env"
+    origin = urlsplit(settings.api_host)
+    if origin.scheme != "https" or origin.port not in (None, 443):
+        # A hostname-only netrc entry cannot authorize another origin.
+        return "", "none"
     file = next(
         (p for p in (Path.home() / ".netrc", Path.home() / "_netrc") if p.is_file()),
         None,
@@ -236,9 +247,7 @@ def credentials(settings: Settings, scope: Scope) -> tuple[str, str]:
                 info = file.stat()
                 if info.st_uid != os.getuid() or info.st_mode & 0o077:
                     raise SwanLabError("SwanLab netrc must be owner-only on POSIX")
-            entry = netrc.netrc(str(file)).hosts.get(
-                urlsplit(settings.api_host).hostname or ""
-            )
+            entry = netrc.netrc(str(file)).hosts.get(origin.hostname or "")
         except (netrc.NetrcParseError, OSError, UnicodeError):
             raise SwanLabError(
                 "Could not read SwanLab credentials from netrc"

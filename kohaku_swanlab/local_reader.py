@@ -195,7 +195,8 @@ def _looks_like_run(directory: Path, root: Path) -> bool:
         )
         or any(
             p.is_file() and confined(directory, p.name)
-            for p in directory.glob("*.swanlog")
+            for pattern in ("*.swanlog", "*.swanlab")
+            for p in directory.glob(pattern)
             if p.name != "runs.swanlog"
         )
     ) and directory.is_relative_to(root)
@@ -209,7 +210,17 @@ def _discover(root: Path):
             for child in sorted(directory.iterdir()):
                 if (
                     child.name.startswith(".")
-                    or child.name in ("media", "samples", "files", "console")
+                    or child.name
+                    in (
+                        "media",
+                        "samples",
+                        "files",
+                        "console",
+                        "checkpoints",
+                        "__pycache__",
+                        "node_modules",
+                        "debug",
+                    )
                     or not child.is_dir()
                     or child.is_symlink()
                     or child.resolve() != child
@@ -218,7 +229,7 @@ def _discover(root: Path):
                 yield from visit(child, depth - 1)
 
     if root.is_dir() and root.resolve() == root:
-        yield from visit(root, 2)
+        yield from visit(root, 4)
 
 
 def _candidate(directory: Path, root: Path) -> Candidate:
@@ -264,6 +275,9 @@ def _line_entry(entry, default_key: str, out: dict) -> None:
     t = timestamp(entry.get("timestamp", entry.get("_timestamp", entry.get("time"))))
     if "value" in entry or "data" in entry and not isinstance(entry["data"], dict):
         key = entry.get("key", entry.get("tag", entry.get("metric", default_key)))
+        if not isinstance(key, str):
+            LOG.warning("Ignoring local SwanLab metric with a non-string key")
+            return
         values = {key: entry.get("value", entry.get("data"))}
     else:
         inner = obj(entry.get("metrics")) or obj(entry.get("data"))
@@ -612,7 +626,7 @@ def _load(candidate: Candidate) -> Run:
         project = project.get("value") or project.get("name")
     fallback = (
         generic_parent.parent.name
-        if generic_parent.name == "swanlog"
+        if generic_parent.name in ("swanlog", "swanlab")
         else generic_parent.name
     )
     state = row.get(
