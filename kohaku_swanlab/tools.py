@@ -206,6 +206,7 @@ def _bound(args: dict, field: str, default: int, low: int, high: int) -> int:
 
 
 class SwanLabQuery(_Reader):
+    network_hosts: tuple[str, ...] = ("api.swanlab.cn",)
     _name = "swanlab_query"
     _description = "Read SwanLab runs, configs and logs."
     actions = QUERY
@@ -213,6 +214,7 @@ class SwanLabQuery(_Reader):
 
 
 class SwanLabMetrics(_Reader):
+    network_hosts: tuple[str, ...] = ("api.swanlab.cn",)
     _name = "swanlab_metrics"
     _description = "Read SwanLab curves, diagnostics and samples."
     actions = METRICS

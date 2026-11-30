@@ -31,4 +31,7 @@ ui:
       clickThrough: true
       defaultVisible: true
 plugins:
-  - { name: swanlab, module: kohaku_swanlab.plugin, class: SwanLabPlugin }
+  - name: swanlab
+    module: kohaku_swanlab.plugin
+    class: SwanLabPlugin
+    description: "SwanLab training experiment monitor, metric curves, and run inspector"

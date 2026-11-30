@@ -30,7 +30,11 @@ Supply `source` (`local`, `cloud`, or `auto`), `project`, and a `run_ids` array 
 
 class SwanLabPlugin(BasePlugin):
     name = "swanlab"
+    description = "SwanLab training experiment monitor, metric curves, and run inspector"
     doc_prefix = "swanlab"
+
+    def on_disable(self) -> None:
+        """The read-only tools hold no plugin-owned runtime resources."""
 
     def contribute_tools(self) -> list[BaseTool]:
         return [SwanLabQuery(), SwanLabMetrics()]
