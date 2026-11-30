@@ -189,8 +189,22 @@ export function resolveRunBadgeTone(rawAlertLevel, rawState) {
   if (alert === "danger" || alert === "error") return "danger"
   if (alert === "warn" || alert === "warning") return "warn"
   const state = typeof rawState === "string" ? rawState.trim().toLowerCase() : ""
+  if (state === "stopped") return "ok"
   if (state === "crashed" || state === "aborted" || state === "failed") return "danger"
   return "ok"
+}
+
+/**
+ * Format compact dock badge label for v2-dock ("ksl-status-pill--dock") while keeping full text in tooltip.
+ * Returns "!N" when crashed > 0, "N" when running > 0, or "" when idle.
+ */
+export function formatCompactSwanLabDockBadge(summary) {
+  if (!summary || typeof summary !== "object") return ""
+  const crashed = Number(summary.crashed_count) || 0
+  const running = Number(summary.running_count) || 0
+  if (crashed > 0) return `!${crashed}`
+  if (running > 0) return String(running)
+  return ""
 }
 
 /**

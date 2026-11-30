@@ -18,12 +18,13 @@ from .models import (
     Log,
     Run,
     Sample,
+    active_run_state,
     integer,
     iso,
+    latest_point_timestamp,
     media_kind,
     number,
     obj,
-    run_state,
     timestamp,
 )
 from .settings import SwanLabError
@@ -219,7 +220,8 @@ class CloudClient:
         )
 
     def _paged(self, path: str, limit: int, *keys: str) -> Iterator[dict]:
-        remaining, page, size = limit, 1, max(10, min(50, limit))
+        remaining, page = limit, 1
+        size = 10 if limit <= 10 else (20 if limit <= 20 else 50)
         while remaining > 0:
             payload = self.request("GET", path, params={"page": page, "size": size})
             rows = _list(payload, *keys)
@@ -231,10 +233,10 @@ class CloudClient:
             total = integer(result.get("total"))
             pages = integer(result.get("pages"))
             if (
-                len(rows) < size
-                or isinstance(payload, list)
-                or (total is not None and page * size >= total)
+                not rows
                 or (pages is not None and page >= pages)
+                or (pages is None and total is not None and limit - remaining >= total)
+                or (len(rows) < size and total is None and pages is None)
             ):
                 break
             page += 1
@@ -395,6 +397,37 @@ class CloudClient:
             )
         return series
 
+    def batch_primary_series(
+        self,
+        project_id: str,
+        rows_and_keys: list[tuple[dict, str]],
+        num: int = 120,
+    ) -> dict[str, dict[str, tuple[Point, ...]]]:
+        columns = {}
+        for raw, key in rows_and_keys:
+            ref = self.ref(project_id, raw)
+            if ref["experimentId"] and key:
+                ref.pop("projectId")
+                columns[ref["experimentId"], key] = ref | {"key": key}
+        pairs = list(columns)
+        result: dict[str, dict[str, tuple[Point, ...]]] = {}
+        for offset in range(0, len(pairs), _MAX_METRIC_KEY_BATCH_SIZE):
+            batch = pairs[offset : offset + _MAX_METRIC_KEY_BATCH_SIZE]
+            payload = self.request(
+                "POST",
+                "/house/metrics/scalar",
+                body={
+                    "projectId": project_id,
+                    "columns": [columns[pair] for pair in batch],
+                    "xType": "step",
+                    "range": [0, 0],
+                    "num": num,
+                },
+            )
+            for (run_id, key), rows in _series_by_experiment(payload, batch).items():
+                result.setdefault(run_id, {})[key] = _points(rows)
+        return result
+
     def samples(
         self, project_id: str, raw: dict, key: str, step: int | None
     ) -> tuple[list[int], int | None, list[Sample]]:
@@ -522,7 +555,35 @@ class CloudClient:
     ) -> Run:
         run_id = self.run_id(raw)
         profile = obj(raw.get("profile"))
-        state = run_state(raw.get("state", raw.get("status")))
+        created = timestamp(raw.get("createdAt") or raw.get("created_at"))
+        finished = timestamp(raw.get("finishedAt") or raw.get("finished_at"))
+        updated = timestamp(raw.get("updatedAt") or raw.get("updated_at"))
+        last_point = latest_point_timestamp(series)
+        last_active = next(
+            (
+                value
+                for value in (
+                    last_point,
+                    updated,
+                    finished,
+                    created,
+                )
+                if value is not None
+            ),
+            None,
+        )
+        # A resumed run may keep the previous attempt's finish time.
+        end_of_activity = (
+            None
+            if last_point is not None and finished is not None and last_point > finished
+            else finished
+        )
+        state = active_run_state(
+            raw.get("state", raw.get("status")),
+            end_of_activity,
+            last_active,
+            time.time(),
+        )
         summary = {key: _summary_entry(entry) for key, entry in summary.items()}
         steps = [
             step for entry in summary.values() if isinstance(step := entry["step"], int)
@@ -535,9 +596,9 @@ class CloudClient:
             str(raw.get("name") or run_id),
             project,
             state,
-            iso(raw.get("createdAt", raw.get("created_at"))),
-            iso(raw.get("finishedAt", raw.get("finished_at"))),
-            iso(raw.get("updatedAt", raw.get("createdAt"))),
+            iso(created),
+            iso(finished),
+            iso(last_active),
             config=obj(profile.get("config", raw.get("config"))),
             metadata=obj(profile.get("metadata", raw.get("metadata"))),
             summary=summary,
@@ -579,6 +640,35 @@ def _series_by_key(payload, keys: list[str]) -> dict:
             rows = data["data"]
         result[keys[0]] = rows
     return result
+
+
+def _series_by_experiment(
+    payload, pairs: list[tuple[str, str]]
+) -> dict[tuple[str, str], list]:
+    data = obj(payload)
+    rows = _list(payload, "metrics", "curves", "series", "columns", "data")
+    if "experimentId" in data:
+        rows = [data]
+    indexed = {}
+    has_ids = False
+    for entry in rows:
+        row = obj(entry)
+        run_id, key = row.get("experimentId"), row.get("key")
+        if isinstance(run_id, str):
+            has_ids = True
+            if isinstance(key, str) and (run_id, key) in pairs:
+                indexed[run_id, key] = _list(row, "metrics", "points", "data")
+    for run_id, key in pairs:
+        if (run_id, key) not in indexed and run_id in data:
+            keyed = _series_by_key(data[run_id], [key])
+            if key in keyed:
+                indexed[run_id, key] = keyed[key]
+    if not indexed and not has_ids and len(pairs) == 1:
+        # Some single-column responses omit the experiment identifier.
+        run_id, key = pairs[0]
+        for name, points in _series_by_key(payload, [key]).items():
+            indexed[run_id, name] = points
+    return indexed
 
 
 def _points(rows: list) -> tuple[Point, ...]:

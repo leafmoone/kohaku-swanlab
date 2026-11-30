@@ -6,6 +6,7 @@
   "status.running": "{count} Running",
   "status.idle": "SwanLab Idle",
   "status.crashed": "{count} Crashed",
+  "status.stopped": "Stopped",
   "status.popoverTitle": "SwanLab Quick Monitor",
   "status.recentEmpty": "No recent experiments found. Configure local roots or cloud API key in Settings.",
   "status.openStudio": "Open Studio",

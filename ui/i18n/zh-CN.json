@@ -6,6 +6,7 @@
   "status.running": "{count} 运行中",
   "status.idle": "SwanLab 空闲",
   "status.crashed": "{count} 异常中断",
+  "status.stopped": "已停止",
   "status.popoverTitle": "SwanLab 快捷实验监控",
   "status.recentEmpty": "暂无最近实验记录，请在设置中配置本地扫描目录或云端 API Key。",
   "status.openStudio": "打开炼丹工作台",

@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from functools import cached_property
 from pathlib import Path
 
 from .analysis import (
+    Point,
     config_diff,
     diagnose_run,
     lttb,
@@ -113,24 +115,50 @@ class Service:
         with self.cloud() as cloud:
             project_id, rows = cloud.run_refs(project, limit)
             summaries = cloud.summaries(project_id, rows)
-            runs = []
-            for row in rows:
-                rid = cloud.run_id(row)
-                if not rid:
-                    continue
+            keyed_rows = [(rid, row) for row in rows if (rid := cloud.run_id(row))]
+
+            def describe(
+                item: tuple[str, dict],
+            ) -> tuple[str, dict, dict, list[str], list[str]]:
+                rid, row = item
+                if not overview and "profile" not in row:
+                    row = row | cloud.run_at(cloud.project_path(project), rid)
                 summary = obj(summaries.get(rid)) or obj(row.get("summary"))
-                if overview:
-                    key = primary_key(scalar_metric_keys(summary))
-                    series = cloud.series(project_id, row, [key]) if key else {}
-                    runs.append(cloud.to_run(project, row, summary, series, {}))
-                else:
-                    if "profile" not in row:
-                        project_id, detail = cloud.run_ref(project, rid)
-                        row = row | detail
-                    runs.append(
-                        _cloud_run(cloud, project, project_id, row, summary, False)
+                scalar = scalar_metric_keys(summary)
+                media = []
+                if not overview:
+                    scalar = scalar_metric_keys(
+                        set(scalar) | set(cloud.keys(project_id, row, "scalar"))
                     )
-        return tuple(runs)
+                    media = cloud.keys(project_id, row, "media")
+                return rid, row, summary, scalar, media
+
+            if overview or len(keyed_rows) <= 1:
+                described = list(map(describe, keyed_rows))
+            else:
+                # The keys API merges multiple experiments into one inventory.
+                # Keep per-run inventories without serializing their lookups.
+                with ThreadPoolExecutor(max_workers=4) as workers:
+                    described = list(workers.map(describe, keyed_rows))
+            primary = cloud.batch_primary_series(
+                project_id,
+                [
+                    (row, key)
+                    for _, row, summary, scalar, _ in described
+                    if (key := primary_key(scalar_metric_keys(summary) or scalar))
+                ],
+            )
+            return tuple(
+                cloud.to_run(
+                    project,
+                    row,
+                    summary,
+                    (dict.fromkeys(scalar, ()) if not overview else {})
+                    | primary.get(rid, {}),
+                    {key: {} for key in media},
+                )
+                for rid, row, summary, scalar, media in described
+            )
 
     def selected_runs(
         self,
@@ -282,10 +310,7 @@ class Service:
                 )
                 for p in subset:
                     relevant = [run for run in all_runs if run.project == p["id"]]
-                    p["running_count"] = max(
-                        p["running_count"],
-                        sum(run.state == "running" for run in relevant),
-                    )
+                    p["running_count"] = sum(run.state == "running" for run in relevant)
                     p["alert_count"] = max(
                         p["alert_count"],
                         sum(_diagnostic(run)["level"] != "ok" for run in relevant),
@@ -351,9 +376,15 @@ def _cloud_run(
         set(cloud.keys(project_id, row, "scalar")) | set(summary)
     )
     media = cloud.keys(project_id, row, "media")
-    series = dict.fromkeys(scalar, ())
+    series: dict[str, tuple[Point, ...]] = {key: () for key in scalar}
     if read_series:
         series.update(cloud.series(project_id, row, scalar))
+    elif key := primary_key(scalar):
+        series.update(
+            cloud.batch_primary_series(project_id, [(row, key)]).get(
+                cloud.run_id(row), {}
+            )
+        )
     return cloud.to_run(project, row, summary, series, {key: {} for key in media})
 
 
@@ -404,6 +435,7 @@ def run_json(run: Run) -> dict:
         "state": run.state,
         "created_at": run.created_at,
         "finished_at": run.finished_at,
+        "updated_at": run.updated_at,
         "latest_step": run.latest_step,
         "config": run.config,
         "metadata": run.metadata,

@@ -13,6 +13,7 @@ import { translateSwanLabText } from "./i18n.js"
 import {
   buildDiagnosticBrief,
   buildSparklinePoints,
+  formatCompactSwanLabDockBadge,
   formatMetricValue,
   formatRunState,
   resolveRunBadgeTone,
@@ -123,6 +124,8 @@ function createQuickMonitorState(store) {
     return tr("status.idle", {})
   })
 
+  const dockBadgeText = computed(() => formatCompactSwanLabDockBadge(summary.value))
+
   function updatePopoverAnchor() {
     if (!pillEl.value || typeof window === "undefined" || typeof pillEl.value.getBoundingClientRect !== "function") {
       return
@@ -218,22 +221,48 @@ function createQuickMonitorState(store) {
   }
 
   function renderPillButton(extraClass) {
+    const isDockCompact = typeof extraClass === "string" && extraClass.includes("ksl-status-pill--dock")
+    const children = [
+      h("span", { class: ["ksl-status-dot", `ksl-status-dot--${summary.value.alert_level}`] }),
+      iconActivity(),
+    ]
+    if (isDockCompact) {
+      if (dockBadgeText.value) {
+        children.push(
+          h(
+            "span",
+            {
+              class: [
+                "ksl-dock-count",
+                summary.value.crashed_count > 0 ? "ksl-dock-count--danger" : "",
+              ],
+            },
+            dockBadgeText.value,
+          ),
+        )
+      }
+    } else {
+      children.push(h("span", { class: "ksl-status-label" }, pillText.value))
+    }
+
     return h(
       "button",
       {
         ref: pillEl,
         type: "button",
-        class: ["ksl-status-pill", `ksl-status-pill--${summary.value.alert_level}`, extraClass],
-        title: tr("status.title", {}),
+        class: [
+          "ksl-status-pill",
+          `ksl-status-pill--${summary.value.alert_level}`,
+          isDockCompact ? "ksl-status-pill--compact" : "",
+          extraClass,
+        ],
+        title: isDockCompact ? `${tr("status.title", {})} · ${pillText.value}` : tr("status.title", {}),
+        "aria-label": isDockCompact ? `${tr("status.title", {})} · ${pillText.value}` : tr("status.title", {}),
         "aria-expanded": open.value ? "true" : "false",
         "data-testid": "ksl-status-pill",
         onClick: togglePopover,
       },
-      [
-        h("span", { class: ["ksl-status-dot", `ksl-status-dot--${summary.value.alert_level}`] }),
-        iconActivity(),
-        h("span", { class: "ksl-status-label" }, pillText.value),
-      ],
+      children,
     )
   }
 
@@ -250,7 +279,10 @@ function createQuickMonitorState(store) {
         },
         [
           h("header", { class: "ksl-popover-head" }, [
-            h("span", { class: "ksl-popover-title" }, tr("status.popoverTitle", {})),
+            h("div", { class: "ksl-popover-title-wrap" }, [
+              h("span", { class: "ksl-popover-title" }, tr("status.popoverTitle", {})),
+              h("span", { class: "ksl-popover-subline" }, pillText.value),
+            ]),
             h("div", { class: "ksl-popover-actions" }, [
               h(
                 "button",

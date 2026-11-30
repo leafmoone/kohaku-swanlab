@@ -4,6 +4,7 @@ import json
 import logging
 import re
 import sqlite3
+import time
 from collections import defaultdict
 from contextlib import closing
 from dataclasses import dataclass
@@ -19,12 +20,13 @@ from .models import (
     Log,
     Run,
     Sample,
+    active_run_state,
     integer,
     iso,
+    latest_point_timestamp,
     media_kind,
     number,
     obj,
-    run_state,
     timestamp,
 )
 from .settings import SwanLabError
@@ -635,6 +637,16 @@ def _load(candidate: Candidate) -> Run:
             "state", info.get("state", metadata.get("state", metadata.get("status")))
         ),
     )
+    finished = timestamp(
+        row.get("finish_time")
+        or row.get("finished_at")
+        or info.get("finished")
+        or metadata.get("finished_at")
+    )
+    last_point = latest_point_timestamp(series)
+    last_active = (
+        max(modified / 1e9, last_point) if last_point is not None else modified / 1e9
+    )
     return Run(
         str(info.get("run_id") or row.get("run_id") or directory.name),
         str(
@@ -644,20 +656,15 @@ def _load(candidate: Candidate) -> Run:
             or directory.name
         ),
         str(project or fallback or "swanlog"),
-        run_state(state),
+        active_run_state(state, finished, last_active, time.time()),
         iso(
             row.get("create_time")
             or row.get("created_at")
             or info.get("created")
             or metadata.get("created_at")
         ),
-        iso(
-            row.get("finish_time")
-            or row.get("finished_at")
-            or info.get("finished")
-            or metadata.get("finished_at")
-        ),
-        iso(modified / 1e9),
+        iso(finished),
+        iso(last_active),
         directory,
         config,
         metadata,

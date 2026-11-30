@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from pathlib import Path
 
 from .analysis import Point
+
+STALE_RUNNING_SECONDS = 1800
 
 
 @dataclass(frozen=True, slots=True)
@@ -145,6 +148,32 @@ def run_state(value) -> str:
     if raw in ("aborted", "stopped", "killed", "canceled", "cancelled"):
         return "aborted"
     return "unknown"
+
+
+def latest_point_timestamp(series: Mapping[str, tuple[Point, ...]]) -> float | None:
+    return max(
+        (
+            point.timestamp
+            for points in series.values()
+            for point in points
+            if point.timestamp is not None
+        ),
+        default=None,
+    )
+
+
+def active_run_state(
+    value: object, finished_at: float | None, last_active: float | None, now: float
+) -> str:
+    state = run_state(value)
+    if (
+        state == "running"
+        and finished_at is None
+        and last_active is not None
+        and now - last_active > STALE_RUNNING_SECONDS
+    ):
+        return run_state("stopped")
+    return state
 
 
 def _redact(value: str, secrets: tuple[str, ...], mapping_key: bool = False) -> str:

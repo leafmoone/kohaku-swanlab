@@ -6,6 +6,7 @@
   "status.running": "{count} 執行中",
   "status.idle": "SwanLab 閒置",
   "status.crashed": "{count} 異常中斷",
+  "status.stopped": "已停止",
   "status.popoverTitle": "SwanLab 快捷實驗監控",
   "status.recentEmpty": "暫無最近實驗紀錄，請在設定中設定本機掃描目錄或雲端 API Key。",
   "status.openStudio": "開啟訓練工作台",
