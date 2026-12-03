@@ -1,20 +1,60 @@
 from __future__ import annotations
 
+import asyncio
+import time
+from contextlib import asynccontextmanager
+from functools import wraps
 from typing import Annotated, Literal, TypeAlias
+from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from kohakuterrarium.api.auth.models import User
 from kohakuterrarium.api.ext import get_auth_config, require_user
 from pydantic import BaseModel, ConfigDict, Field
 
+from .cache import DEADLINE, REQUEST, offload, remaining, trace
 from .local_reader import local_media
 from .media_response import SampleFileResponse
 from .models import MEDIA_TYPES, media_kind
 from .service import Service, run_json
-from .settings import Scope, SwanLabError, load_settings
+from .settings import Scope, SwanLabError
 
-router = APIRouter()
+
+def _prime_public(multi_user):
+    # Prime only public preferences before ASGI starts serving. Never scan runs or log in here.
+    from .settings import settings_path
+
+    scopes = [Scope()]
+    if multi_user:
+        base = settings_path(Scope()).parent.parent
+        scopes = [
+            Scope(True, int(p.name[5:]), False)
+            for p in base.glob("user-*")
+            if p.name[5:].isascii()
+            and p.name[5:].isdigit()
+            and len(p.name) < 24
+            and p.is_dir()
+            and p.resolve() == p
+            and not (p / "settings.json").is_symlink()
+        ]
+    for scope in scopes:
+        try:
+            Service.open(scope)
+        except SwanLabError:
+            # Invalid/inaccessible preferences are reported to their owner, not to other users.
+            continue
+
+
+@asynccontextmanager
+async def _lifespan(app):
+    auth = getattr(app.state, "auth_config", None)
+    if auth is not None:
+        await offload(_prime_public, auth.multi_user_enabled, config=True)
+    yield
+
+
+router = APIRouter(lifespan=_lifespan)
 Source: TypeAlias = Literal["local", "cloud"]
 Axis: TypeAlias = Literal["step", "timestamp", "time", "relative_time", "wall_time"]
 Identifier: TypeAlias = Annotated[str, Field(min_length=1, max_length=1024)]
@@ -32,20 +72,33 @@ class CompareRequest(BaseModel):
 
 
 def _error(exc: SwanLabError) -> HTTPException:
-    return HTTPException(exc.status, str(exc))
+    return HTTPException(exc.status, str(exc), headers={"X-Request-ID": REQUEST.get()})
 
 
-def _service(
+async def _service(
     request: Request, user: Annotated[User | None, Depends(require_user)]
 ) -> Service:
-    cfg = get_auth_config(request)
-    scope = Scope(
-        cfg.multi_user_enabled,
-        user.id if user else None,
-        bool(user and user.role == "admin"),
-    )
+    def open_service():
+        cfg = get_auth_config(request)
+        return Service.open(
+            Scope(
+                cfg.multi_user_enabled,
+                user.id if user else None,
+                bool(user and user.role == "admin"),
+            )
+        )
+
     try:
-        return Service(scope, load_settings(scope))
+        REQUEST.set(uuid4().hex)
+        DEADLINE.set(0.0)
+        if request.url.path.endswith("/compare"):
+            DEADLINE.set(time.monotonic() + 12)
+            return await asyncio.wait_for(
+                offload(open_service, config=True), remaining()
+            )
+        return await offload(open_service, config=True)
+    except TimeoutError:
+        raise HTTPException(504, "SwanLab compare deadline exceeded") from None
     except SwanLabError as exc:
         raise _error(exc) from None
 
@@ -53,7 +106,37 @@ def _service(
 Reader: TypeAlias = Annotated[Service, Depends(_service)]
 
 
+def _route(fn):
+    @wraps(fn)
+    async def wrapped(*args, **kwargs):
+        start = time.monotonic()
+
+        def respond():
+            try:
+                result = fn(*args, **kwargs)
+            except HTTPException:
+                trace("api", fn.__name__, start, outcome="error")
+                raise
+            response = JSONResponse(result) if isinstance(result, dict) else result
+            response.headers["X-Request-ID"] = REQUEST.get()
+            return response
+
+        try:
+            if DEADLINE.get():
+                return await asyncio.wait_for(offload(respond), remaining())
+            return await offload(respond)
+        except TimeoutError:
+            raise _error(
+                SwanLabError("SwanLab compare deadline exceeded", 504)
+            ) from None
+        except SwanLabError as exc:
+            raise _error(exc) from None
+
+    return wrapped
+
+
 @router.get("/projects")
+@_route
 def projects(
     service: Reader, source: Literal["auto", "local", "cloud"] = "auto"
 ) -> dict:
@@ -64,6 +147,7 @@ def projects(
 
 
 @router.get("/runs")
+@_route
 def runs(
     service: Reader,
     source: Source,
@@ -81,7 +165,27 @@ def runs(
         raise _error(exc) from None
 
 
+@router.get("/compare")
+@_route
+def compare_query(
+    service: Reader,
+    source: Source,
+    project: Identifier,
+    run_ids: Annotated[list[Identifier], Query(min_length=1, max_length=16)],
+    keys: Annotated[list[Identifier] | None, Query(max_length=128)] = None,
+    max_points: Annotated[int, Query(ge=2, le=5000)] = 600,
+    x_axis: Axis = "step",
+) -> dict:
+    try:
+        return service.json(
+            service.compare(source, project, run_ids, keys, max_points, x_axis)
+        )
+    except SwanLabError as exc:
+        raise _error(exc) from None
+
+
 @router.post("/compare")
+@_route
 def compare(body: CompareRequest, service: Reader) -> dict:
     try:
         return service.json(
@@ -99,6 +203,7 @@ def compare(body: CompareRequest, service: Reader) -> dict:
 
 
 @router.get("/samples")
+@_route
 def samples(
     service: Reader,
     source: Source,
@@ -114,6 +219,7 @@ def samples(
 
 
 @router.get("/local-media")
+@_route
 def media(
     service: Reader, project: Identifier, run_id: Identifier, rel: Identifier
 ) -> FileResponse:
@@ -135,6 +241,7 @@ def media(
 
 
 @router.get("/logs")
+@_route
 def logs(
     service: Reader,
     source: Source,

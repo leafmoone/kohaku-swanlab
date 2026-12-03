@@ -3,18 +3,24 @@
  * Registers the SwanLab Studio tab, Settings section, Statusbar item, and Command.
  */
 
+import { defineAsyncComponent } from "vue"
 import { defineExtension } from "@kohakuterrarium/ui-sdk"
 
 import { createSwanLabStore, disposeSwanLabStore } from "./src/api.js"
-import { createSettingsView } from "./src/SettingsView.js"
 import { createDockStageOverlay, createStatusBarItem } from "./src/StatusBarItem.js"
-import { createStudioView } from "./src/StudioView.js"
 
 export default defineExtension((kt) => {
   const store = createSwanLabStore(kt)
 
-  kt.registerTab("swanlab-studio", createStudioView(store), {})
-  kt.registerSettingsSection("swanlab-settings", createSettingsView(store), {})
+  const LazyStudioView = defineAsyncComponent(() =>
+    import("./src/StudioView.js").then((mod) => mod.createStudioView(store)),
+  )
+  const LazySettingsView = defineAsyncComponent(() =>
+    import("./src/SettingsView.js").then((mod) => mod.createSettingsView(store)),
+  )
+
+  kt.registerTab("swanlab-studio", LazyStudioView, {})
+  kt.registerSettingsSection("swanlab-settings", LazySettingsView, {})
   kt.registerStatusItem("swanlab-status", createStatusBarItem(store), {})
   kt.registerOverlay("stage", createDockStageOverlay(store), {})
   kt.registerCommand("open-swanlab", () => {
@@ -22,6 +28,6 @@ export default defineExtension((kt) => {
   })
 
   kt.onDispose(() => {
-    disposeSwanLabStore()
+    disposeSwanLabStore(store)
   })
 })

@@ -2,20 +2,25 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import sqlite3
+import stat
 import time
-from collections import defaultdict
+from collections import defaultdict, deque
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path, PureWindowsPath
+from threading import RLock
 from urllib.parse import urlencode
 
 import yaml
 
 from . import swanlog
 from .analysis import Point
+from .cache import Cache
+from .media_response import open_canonical_sample
 from .models import (
     Log,
     Run,
@@ -73,6 +78,8 @@ def confined(directory: Path, rel: str) -> Path | None:
 
 
 def _nested(directory: Path, rel: str):
+    if not (directory / rel).is_dir():
+        return
     base = confined(directory, rel)
     if base is None or not base.is_dir():
         return
@@ -82,9 +89,11 @@ def _nested(directory: Path, rel: str):
             yield raw
 
 
-def _signature(directory: Path, paths) -> tuple[tuple[str, int, int], ...]:
+def _signature(directory: Path, paths) -> tuple:
     results = []
     for rel in sorted(set(paths)):
+        if not (directory / rel).exists():
+            continue
         p = confined(directory, rel)
         if p is None:
             continue
@@ -92,8 +101,10 @@ def _signature(directory: Path, paths) -> tuple[tuple[str, int, int], ...]:
             st = p.stat()
         except FileNotFoundError:
             continue
-        if p.is_file():
-            results.append((rel, st.st_mtime_ns, st.st_size))
+        if stat.S_ISREG(st.st_mode):
+            results.append(
+                (rel, st.st_mtime_ns, st.st_size, st.st_dev, st.st_ino, st.st_ctime_ns)
+            )
     return tuple(results)
 
 
@@ -106,7 +117,7 @@ def _document(path: Path) -> dict:
             json.loads(content) if path.suffix == ".json" else yaml.safe_load(content)
         )
     except (ValueError, OSError, yaml.YAMLError):
-        LOG.warning("Could not parse local SwanLab document %s", path.name)
+        LOG.warning("Could not parse local SwanLab document")
         return {}
 
 
@@ -115,15 +126,17 @@ def _file_document(directory: Path, paths: tuple[str, ...]) -> dict:
         (
             result
             for rel in paths
-            if (p := confined(directory, rel)) and (result := _document(p))
+            if (directory / rel).is_file()
+            and (p := confined(directory, rel))
+            and (result := _document(p))
         ),
         {},
     )
 
 
 @lru_cache(maxsize=64)
-def _sqlite(root: Path, signature: tuple) -> tuple[dict, dict]:
-    if not any(name == "runs.swanlog" for name, _, _ in signature):
+def _sqlite(root: Path, signature: tuple, namespace: tuple) -> tuple[dict, dict]:
+    if not any(entry[0] == "runs.swanlog" for entry in signature):
         return {}, {}
     if any(
         p.is_symlink() or p.resolve() != p
@@ -234,10 +247,12 @@ def _discover(root: Path):
         yield from visit(root, 4)
 
 
-def _candidate(directory: Path, root: Path) -> Candidate:
+def _candidate(directory: Path, root: Path, namespace: tuple) -> Candidate:
     index_root = directory.parent if directory != root else root
     rows, projects = _sqlite(
-        index_root, _signature(index_root, ("runs.swanlog", "runs.swanlog-wal"))
+        index_root,
+        _signature(index_root, ("runs.swanlog", "runs.swanlog-wal")),
+        namespace,
     )
     base_id = directory.name.removeprefix("run-")
     row = next(
@@ -254,17 +269,6 @@ def _candidate(directory: Path, root: Path) -> Candidate:
         or projects.get(str(row.get("project_id")))
     )
     return Candidate(directory, root, row, str(project or ""))
-
-
-def _json_lines(path: Path):
-    with path.open(encoding="utf-8-sig", errors="replace") as stream:
-        for line in stream:
-            if not line.strip():
-                continue
-            try:
-                yield json.loads(line)
-            except ValueError:
-                LOG.warning("Ignoring malformed JSON line in %s", path.name)
 
 
 def _line_entry(entry, default_key: str, out: dict) -> None:
@@ -328,25 +332,6 @@ def _log_entry(entry) -> Log:
     )
 
 
-def _console(directory: Path, paths: set[str]) -> tuple[Log, ...]:
-    result = []
-    for rel in sorted(paths):
-        if not (
-            rel.startswith("console/")
-            or rel in ("train.log", "files/output.log", "output.log")
-        ):
-            continue
-        path = confined(directory, rel)
-        if not path:
-            continue
-        if path.suffix in (".jsonl", ".ndjson"):
-            result.extend(_log_entry(entry) for entry in _json_lines(path))
-        else:
-            with path.open(encoding="utf-8", errors="replace") as stream:
-                result.extend(_log_entry(line.rstrip("\r\n")) for line in stream)
-    return tuple(result)
-
-
 def _sample(
     directory: Path,
     rel: str,
@@ -399,7 +384,7 @@ def _protobuf(
     info: dict,
     series: dict,
     media: dict,
-    logs: list,
+    logs: Tail,
 ):
     for kind, wire in swanlog.fields(data):
         if kind not in (10, 11, 12, 13, 14, 16, 20):
@@ -434,7 +419,7 @@ def _protobuf(
                 )
             elif isinstance(row.get(5), bytes):
                 media_kind_name = {2: "image", 3: "audio", 4: "text"}.get(
-                    row.get(3), ""
+                    row.get(3, 0), ""
                 )
                 for field, value in swanlog.fields(row[5]):
                     if field != 1:
@@ -474,7 +459,7 @@ def _protobuf(
             info[name] = obj(yaml.safe_load(row[6]))
 
 
-def _legacy(data: bytes, info: dict, series: dict, logs: list) -> None:
+def _legacy(data: bytes, info: dict, series: dict, logs: Tail) -> None:
     row = obj(json.loads(data))
     payload = obj(row.get("data")) or obj(row.get("payload")) or row
     typ = str(row.get("type", row.get("kind", ""))).lower()
@@ -534,52 +519,217 @@ def _filesystem_media(directory: Path, paths: set[str], media: dict) -> None:
             )
 
 
+class Tail:
+    def __init__(self):
+        self.lines = deque(maxlen=1000)
+        self.errors = deque(maxlen=1000)
+        self.count = self.error_count = 0
+
+    def append(self, line):
+        self.lines.append(line)
+        self.count += 1
+        if line.level == "ERROR":
+            self.errors.append(line)
+            self.error_count += 1
+
+    def merge(self, other):
+        self.lines.extend(other.lines)
+        self.errors.extend(other.errors)
+        self.count += other.count
+        self.error_count += other.error_count
+
+
+@dataclass
+class Cursor:
+    info: dict = field(default_factory=dict)
+    series: dict = field(default_factory=dict)
+    media: dict = field(default_factory=lambda: defaultdict(lambda: defaultdict(list)))
+    logs: Tail = field(default_factory=Tail)
+    stamp: tuple = ()
+    parsed_offset: int = 0
+    observed_size: int = 0
+    head: bytes = b""
+    end: bytes = b""
+
+
 @lru_cache(maxsize=128)
-def _read(directory: Path, signature: tuple) -> tuple[dict, dict, dict, tuple]:
-    paths = {row[0] for row in signature}
-    series = defaultdict(dict)
-    media = defaultdict(lambda: defaultdict(list))
-    info, logs = {}, []
-    for rel in sorted(paths):
-        if (
-            Path(rel).parent != Path(".")
-            or not rel.endswith((".swanlog", ".swanlab"))
-            or rel == "runs.swanlog"
-        ):
-            continue
-        path = confined(directory, rel)
-        if path is None:
-            continue
-        try:
-            for version, data in swanlog.records(path):
+def _cursor_holder(namespace, directory, rel):
+    return [Cursor()]
+
+
+_LOCKS = tuple(RLock() for _ in range(16))
+_DISCOVERY = Cache(128)
+_INDEX = Cache(256)
+
+
+def _merge_points(old, newer):
+    if not old or not newer or old[-1].step < newer[0].step:
+        return old + newer
+    by_step = {p.step: p for p in old}
+    by_step.update((p.step, p) for p in newer)
+    return tuple(by_step[s] for s in sorted(by_step))
+
+
+def _part(directory, paths, rel, stamp, namespace, media_stamp):
+    path = confined(directory, rel)
+    if path is None:
+        raise OSError("Local input is no longer available")
+    holder = _cursor_holder(namespace, directory, rel)
+    old = holder[0]
+    binary = rel.endswith((".swanlab", ".swanlog"))
+    console = rel.startswith("console/") or rel in (
+        "train.log",
+        "files/output.log",
+        "output.log",
+    )
+    size: int = stamp[2]
+    stamp = (*stamp, media_stamp if binary else ())
+    if old.stamp == stamp:
+        return old
+    with open_canonical_sample(path) as stream:
+        st = os.fstat(stream.fileno())
+        expected = (stamp[3], stamp[4], stamp[1], size)
+
+        def matches(stat):
+            return (
+                stat.st_dev,
+                stat.st_ino,
+                stat.st_mtime_ns,
+                stat.st_size,
+            ) == expected
+
+        if not matches(st):
+            raise SwanLabError(
+                "Local input changed during discovery; refresh to retry", 409
+            )
+        append = (
+            old.stamp
+            and size > old.observed_size
+            and old.stamp[3:5] == stamp[3:5]
+            and (os.name != "nt" or old.stamp[5] == stamp[5])
+            and old.stamp[-1] == stamp[-1]
+            and stream.read(len(old.head)) == old.head
+        )
+        if append:
+            stream.seek(old.observed_size - len(old.end))
+            append = stream.read(len(old.end)) == old.end
+        # Accumulate only this read's changes until both the handle and its path are revalidated.
+        batch = Cursor(parsed_offset=old.parsed_offset if append else 0)
+        delta = defaultdict(dict)
+        if binary:
+            for version, data, end in swanlog.scan(stream, batch.parsed_offset, size):
                 try:
                     if version == 2:
-                        _protobuf(data, directory, paths, info, series, media, logs)
+                        _protobuf(
+                            data,
+                            directory,
+                            paths,
+                            batch.info,
+                            delta,
+                            batch.media,
+                            batch.logs,
+                        )
                     else:
-                        _legacy(data, info, series, logs)
+                        _legacy(data, batch.info, delta, batch.logs)
                 except (ValueError, TypeError, OverflowError, yaml.YAMLError):
-                    LOG.warning(
-                        "Ignoring invalid SwanLab logical record in %s", path.name
-                    )
-        except (ValueError, OSError):
-            LOG.warning("Could not scan SwanLab data file %s", path.name)
-    for rel in sorted(paths):
-        if rel.endswith((".jsonl", ".ndjson")) and not rel.startswith(
-            ("console/", "samples/", "media/", "files/media/")
+                    LOG.warning("Ignoring invalid SwanLab logical record")
+                batch.parsed_offset = end
+        else:
+            name = Path(rel).with_suffix("").as_posix()
+            for prefix in ("files/metrics/", "metrics/", "files/", "logs/", "scalar/"):
+                name = name.removeprefix(prefix)
+            stream.seek(batch.parsed_offset)
+            pos = batch.parsed_offset
+            while pos < size and (line := stream.readline(size - pos)):
+                pos += len(line)
+                if not line.endswith(b"\n"):
+                    break  # Uncommitted tail: retry just this line after the next append.
+                batch.parsed_offset = pos
+                try:
+                    if console and not rel.endswith((".jsonl", ".ndjson")):
+                        batch.logs.append(
+                            _log_entry(line.decode("utf-8", "replace").rstrip("\r\n"))
+                        )
+                    elif line.strip():
+                        row = json.loads(line)
+                        if console:
+                            batch.logs.append(_log_entry(row))
+                        else:
+                            _line_entry(row, name, delta)
+                except ValueError:
+                    LOG.warning("Ignoring malformed local SwanLab JSON line")
+        stream.seek(0)
+        head = stream.read(min(64, size))
+        stream.seek(max(0, size - 64))
+        end_bytes = stream.read(min(64, size))
+        if not matches(os.fstat(stream.fileno())) or not matches(path.stat()):
+            raise SwanLabError(
+                "Local input changed while reading; refresh to retry", 409
+            )
+        state = old if append else batch
+        if append:
+            state.info.update(batch.info)
+            state.logs.merge(batch.logs)
+            for key, steps in batch.media.items():
+                target = state.media[key]
+                for step, items in steps.items():
+                    target[step].extend(items)
+        for key, points in delta.items():
+            newer = tuple(points[s] for s in sorted(points))
+            state.series[key] = _merge_points(state.series.get(key, ()), newer)
+        state.head, state.end = head, end_bytes
+        state.parsed_offset, state.observed_size = batch.parsed_offset, size
+        state.stamp = stamp
+        holder[0] = state
+        return state
+
+
+@lru_cache(maxsize=32)
+def _read(directory: Path, signature: tuple, namespace: tuple):
+    paths = {row[0] for row in signature}
+    series = {}
+    media = defaultdict(lambda: defaultdict(list))
+    info, logs, console = {}, Tail(), Tail()
+    media_stamp = tuple(
+        s for s in signature if s[0].startswith(("media/", "samples/", "files/media/"))
+    )
+    for stamp in sorted(
+        signature, key=lambda s: (not s[0].endswith((".swanlab", ".swanlog")), s[0])
+    ):
+        rel = stamp[0]
+        binary = (
+            "/" not in rel
+            and rel.endswith((".swanlog", ".swanlab"))
+            and rel != "runs.swanlog"
+        )
+        is_log = rel.startswith("console/") or rel in (
+            "train.log",
+            "files/output.log",
+            "output.log",
+        )
+        if (
+            not binary
+            and not is_log
+            and (
+                not rel.endswith((".jsonl", ".ndjson"))
+                or rel.startswith(("media/", "samples/", "files/media/"))
+            )
         ):
-            path = confined(directory, rel)
-            if path is not None:
-                name = Path(rel).with_suffix("").as_posix()
-                for prefix in (
-                    "files/metrics/",
-                    "metrics/",
-                    "files/",
-                    "logs/",
-                    "scalar/",
-                ):
-                    name = name.removeprefix(prefix)
-                for entry in _json_lines(path):
-                    _line_entry(entry, name, series)
+            continue
+        try:
+            part = _part(directory, paths, rel, stamp, namespace, media_stamp)
+        except ValueError:
+            LOG.warning("Could not decode local SwanLab data file")
+            continue
+        info.update(part.info)
+        for k, values in part.series.items():
+            series[k] = _merge_points(series.get(k, ()), values)
+        for k, steps in part.media.items():
+            for step, items in steps.items():
+                media[k][step].extend(items)
+            media[k]
+        (console if is_log else logs).merge(part.logs)
+    logs = logs if logs.count else console
     _filesystem_media(directory, paths, media)
     info["config"] = obj(info.get("config")) | _file_document(directory, _CONFIG_NAMES)
     info["metadata"] = obj(info.get("metadata")) | _file_document(
@@ -587,19 +737,13 @@ def _read(directory: Path, signature: tuple) -> tuple[dict, dict, dict, tuple]:
     )
     return (
         info,
-        {
-            key: tuple(v for _, v in sorted(points.items()))
-            for key, points in series.items()
-        },
-        {
-            key: {step: tuple(items) for step, items in steps.items()}
-            for key, steps in media.items()
-        },
-        tuple(logs) if logs else _console(directory, paths),
+        series,
+        {k: {s: tuple(v) for s, v in bucket.items()} for k, bucket in media.items()},
+        logs,
     )
 
 
-def _load(candidate: Candidate) -> Run:
+def _load(candidate: Candidate, namespace: tuple, light=False) -> Run:
     directory, row = candidate.directory, candidate.row
     paths: set[str] = set(
         _CONFIG_NAMES + _META_NAMES + ("train.log", "output.log", "files/output.log")
@@ -609,10 +753,57 @@ def _load(candidate: Candidate) -> Run:
         for p in directory.iterdir()
         if p.suffix in (".swanlog", ".swanlab", ".jsonl", ".ndjson")
     )
-    for sub in ("media", "files", "samples", "console", "logs", "metrics", "scalar"):
-        paths.update(_nested(directory, sub))
+    if light:
+        paths.update(("metrics", "console", "logs", "scalar"))
+    else:
+        for sub in (
+            "media",
+            "files",
+            "samples",
+            "console",
+            "logs",
+            "metrics",
+            "scalar",
+        ):
+            paths.update(_nested(directory, sub))
     signature = _signature(directory, paths)
-    info, series, media, logs = _read(directory, signature)
+    if light:
+        info = {
+            "config": _file_document(directory, _CONFIG_NAMES),
+            "metadata": _file_document(directory, _META_NAMES),
+        }
+        for rel in sorted(paths):
+            if (
+                rel.endswith((".swanlab", ".swanlog"))
+                and rel != "runs.swanlog"
+                and (path := confined(directory, rel))
+            ):
+                try:
+                    with open_canonical_sample(path) as stream:
+                        for ver, record, _ in swanlog.scan(stream, 0, 65536):
+                            if ver == 2 and any(
+                                k == 10 for k, _ in swanlog.fields(record)
+                            ):
+                                _protobuf(
+                                    record,
+                                    directory,
+                                    set(),
+                                    info,
+                                    defaultdict(dict),
+                                    defaultdict(dict),
+                                    Tail(),
+                                )
+                                break
+                            if ver == 1:
+                                _legacy(record, info, defaultdict(dict), Tail())
+                                if "run_id" in info:
+                                    break
+                except (ValueError, OSError):
+                    LOG.warning("Could not read local SwanLab descriptor")
+        series, media, logs = {}, {}, Tail()
+    else:
+        with _LOCKS[hash(directory) % len(_LOCKS)]:
+            info, series, media, logs = _read(directory, signature, namespace)
     config, metadata = info["config"], info["metadata"]
     modified = max(
         (entry[1] for entry in signature), default=directory.stat().st_mtime_ns
@@ -671,22 +862,60 @@ def _load(candidate: Candidate) -> Run:
         {key: points[-1].json()["value"] for key, points in series.items() if points},
         series,
         media,
-        logs,
+        tuple(logs.lines),
+        signature=(namespace, directory, signature, light),
+        log_errors=tuple(logs.errors),
+        log_counts=(logs.count, logs.error_count),
     )
 
 
-def local_runs(roots: tuple[Path, ...]) -> tuple[Run, ...]:
+def detail(run: Run, roots, namespace):
+    directory = run.directory
+    if directory is not None and directory.resolve() == directory:
+        for root in roots:
+            if root.resolve() == root and directory.is_relative_to(root):
+                try:
+                    result = _load(_candidate(directory, root, namespace), namespace)
+                except OSError:
+                    raise SwanLabError(
+                        "Local SwanLab run changed or is unreadable", 409
+                    ) from None
+                if (result.project, result.run_id) == (run.project, run.run_id):
+                    return result
+                break
+    raise SwanLabError("Local SwanLab run not found", 404)
+
+
+def local_runs(
+    roots: tuple[Path, ...], namespace: tuple = (), light=False
+) -> tuple[Run, ...]:
     found = {}
     for root in roots:
         try:
-            for directory in _discover(root):
-                if directory not in found:
+            directories = _DISCOVERY.get(
+                (namespace, root), 2.5, lambda root=root: tuple(_discover(root))
+            )
+            for directory in directories:
+                if (
+                    directory not in found
+                    and directory.is_dir()
+                    and directory.resolve() == directory
+                    and directory.is_relative_to(root)
+                ):
                     try:
-                        found[directory] = _load(_candidate(directory, root))
-                    except OSError:
-                        LOG.warning(
-                            "Could not read local SwanLab run %s", directory.name
+
+                        def load(directory=directory, root=root):
+                            return _load(
+                                _candidate(directory, root, namespace), namespace, light
+                            )
+
+                        found[directory] = (
+                            _INDEX.get((namespace, root, directory), 2.5, load)
+                            if light
+                            else load()
                         )
+                    except OSError:
+                        LOG.warning("Could not read local SwanLab run")
         except OSError:
             LOG.warning("Could not enumerate a local SwanLab root")
     ordered = sorted(found.values(), key=lambda run: run.updated_at, reverse=True)

@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import json
 import logging
 import re
 import time
 from collections.abc import Iterable, Iterator
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from hashlib import sha256
 from pathlib import PurePosixPath
@@ -14,6 +16,7 @@ from urllib.parse import quote, urlsplit
 import httpx
 
 from .analysis import Point
+from .cache import Cache, parallel, remaining, trace
 from .models import (
     Log,
     Run,
@@ -35,10 +38,60 @@ class Session:
     username: str
     sid: str = field(repr=False)
     expires: float
+    generation: object = field(default_factory=object, repr=False)
 
 
 LOG = logging.getLogger(__name__)
-_SESSIONS: dict[tuple[str, str, str], Session] = {}
+_SESSIONS = Cache(128)
+_DATA = Cache(512)
+_REFS = Cache(512)
+_POOL = None
+_IN_REQUEST = ContextVar("swanlab_http_read", default=False)
+
+
+def _outside_swanlab(_record):
+    return not _IN_REQUEST.get()
+
+
+def _transport():
+    global _POOL
+    with _LOCK:
+        if _POOL is None:
+            # httpcore partitions connections by origin; TLS policy is fixed. No shared cookie jar.
+            # httpcore DEBUG dumps response headers (including Set-Cookie). Suppress only our reads.
+            for name in (
+                "httpcore.http11",
+                "httpcore.http2",
+                "httpcore.connection",
+                "httpcore.connection_pool",
+            ):
+                logging.getLogger(name).addFilter(_outside_swanlab)
+            _POOL = httpx.HTTPTransport(
+                verify=True,
+                trust_env=False,
+                limits=httpx.Limits(max_connections=16, max_keepalive_connections=12),
+            )
+        return _POOL
+
+
+def _family(path):
+    if path == "/login/api_key":
+        return "login_endpoint"
+    if path == "/house/metrics/log":
+        return "log"
+    if path.startswith(
+        ("/house/metrics/media", "/house/metrics/f_media", "/resources/")
+    ):
+        return "media"
+    if path.startswith(("/house/", "/experiment/")):
+        return "scalar"
+    return (
+        "run"
+        if path.startswith("/project/") and len(path.split("/")) >= 5
+        else "project"
+    )
+
+
 _LOCK = Lock()
 _MAX_METRIC_KEY_BATCH_SIZE = 4
 
@@ -90,30 +143,33 @@ class CloudClient:
         key: str,
         scope_key: str,
         transport: httpx.BaseTransport | None = None,
+        *,
+        era: int = 0,
     ):
         self._key = key
-        self._cache_key = (scope_key, host, sha256(key.encode()).hexdigest())
-        self._http = httpx.Client(
-            base_url=host,
-            timeout=8,
-            follow_redirects=False,
-            trust_env=False,
-            transport=transport,
+        self._cache_key = (
+            scope_key,
+            host,
+            era,
+            sha256(key.encode()).digest(),
+            "cloud",
+            transport,
         )
+        self._host = host
+        self._transport = transport
 
     def __enter__(self) -> Self:
         return self
 
     def __exit__(self, *args) -> None:
-        self._http.close()
+        pass  # The pool is process-owned, not request-owned.
 
     @property
     def username(self) -> str:
         return self.session().username
 
     def cached_username(self) -> str:
-        with _LOCK:
-            cached = _SESSIONS.get(self._cache_key)
+        cached = _SESSIONS.peek(self._cache_key)
         return cached.username if cached and cached.expires > time.time() else ""
 
     def _request(
@@ -124,28 +180,68 @@ class CloudClient:
         body=None,
         params=None,
         headers: dict | None = None,
+        family=None,
     ):
+        family, start = family or _family(path), time.monotonic()
+        guard = _IN_REQUEST.set(True)
         try:
-            answer = self._http.request(
-                method, "/api" + path, json=body, params=params, headers=headers
+            timeout = httpx.Timeout(min(8.0, remaining())).as_dict()
+            request = httpx.Request(
+                method,
+                self._host + "/api" + path,
+                json=body,
+                params=params,
+                headers=headers,
+                extensions={"timeout": timeout},
             )
+            answer = (self._transport or _transport()).handle_request(request)
+            try:
+                content = bytearray()
+                for chunk in answer.iter_bytes():
+                    remaining()
+                    content.extend(chunk)
+            finally:
+                answer.close()
         except (httpx.HTTPError, ValueError):
+            trace("upstream", family, start, outcome="transport_error")
             raise SwanLabError("Could not reach the SwanLab API", 502) from None
-        if answer.status_code in (401, 403):
-            raise SwanLabError("SwanLab authentication or authorization failed", 403)
-        if answer.status_code in (404, 405):
-            raise SwanLabError("SwanLab resource not found", 404)
+        finally:
+            _IN_REQUEST.reset(guard)
+        code = answer.status_code
+        outcome = (
+            "unsupported_endpoint"
+            if code == 405
+            else "not_found"
+            if code == 404
+            else "upstream_error"
+            if not answer.is_success
+            else "ok"
+        )
+        trace("upstream", family, start, code, outcome=outcome)
+        if code in (401, 403):
+            raise SwanLabError("SwanLab authentication or authorization failed", code)
+        if code == 404:
+            raise SwanLabError(f"SwanLab {family} resource not found (404)", 404)
+        if code == 405:
+            raise SwanLabError(
+                f"SwanLab API endpoint rejected method (405, {family})", 405
+            )
         if answer.status_code in (400, 422):
             raise SwanLabError(
                 "SwanLab rejected the request parameters", answer.status_code
             )
         if not answer.is_success:
             raise SwanLabError(f"SwanLab API returned HTTP {answer.status_code}", 502)
-        if answer.status_code == 204 or not answer.content:
+        if answer.status_code == 204 or not content:
             return None
+        if family == "run" and code != 200:
+            raise SwanLabError(
+                f"SwanLab returned an incomplete run response ({code})", 502
+            )
         try:
-            result = answer.json()
+            result = json.loads(content)
         except ValueError:
+            trace("decode", family, start, code, outcome="invalid_json")
             raise SwanLabError(
                 "SwanLab returned an invalid JSON response", 502
             ) from None
@@ -163,11 +259,19 @@ class CloudClient:
     def session(self, force: bool = False, remember: bool = True) -> Session:
         if not self._key:
             raise SwanLabError("Set a SwanLab API key before connecting", 400)
+        if force:
+            with _SESSIONS.lock:
+                _SESSIONS.values.pop(self._cache_key, None)
+        return _SESSIONS.get(
+            self._cache_key,
+            lambda s: max(0, s.expires - time.time() - 15) if remember else 0,
+            self._login,
+            "login_endpoint",
+            force=force,
+        )
+
+    def _login(self):
         now = time.time()
-        with _LOCK:
-            cached = _SESSIONS.get(self._cache_key)
-            if cached and not force and cached.expires > now + 15:
-                return cached
         data = obj(
             self._request(
                 "POST", "/login/api_key", headers={"authorization": self._key}
@@ -183,47 +287,78 @@ class CloudClient:
         ):
             raise SwanLabError("SwanLab did not return a valid session", 502)
         expires = timestamp(data.get("expiredAt")) or now + 300
-        result = Session(username, sid, expires)
-        if not remember:
-            return result
-        with _LOCK:
-            for cache_key, entry in tuple(_SESSIONS.items()):
-                if entry.expires <= now or (
-                    cache_key[0] == self._cache_key[0] and cache_key != self._cache_key
-                ):
-                    del _SESSIONS[cache_key]
-            if len(_SESSIONS) >= 128:
-                del _SESSIONS[next(iter(_SESSIONS))]
-            _SESSIONS[self._cache_key] = result
-        return result
+        return Session(username, sid, expires)
 
-    def request(self, method: str, path: str, *, body=None, params=None):
+    def request(
+        self,
+        method: str,
+        path: str,
+        *,
+        body=None,
+        params=None,
+        family=None,
+        validate=None,
+    ):
+        family = family or _family(path)
         session = self.session()
-        try:
-            return self._request(
-                method,
-                path,
-                body=body,
-                params=params,
-                headers={"Cookie": f"sid={session.sid}"},
-            )
-        except SwanLabError as exc:
-            if exc.status != 403:
-                raise
-        session = self.session(force=True)
-        return self._request(
-            method,
-            path,
-            body=body,
-            params=params,
-            headers={"Cookie": f"sid={session.sid}"},
+        ttl = (
+            2
+            if family == "log"
+            else 5
+            if method == "GET" or family == "scalar" or path.endswith("/keys")
+            else 0
         )
 
-    def _paged(self, path: str, limit: int, *keys: str) -> Iterator[dict]:
+        def load():
+            data = self._authenticated(method, path, body, params, session, family)
+            return validate(data) if validate else data
+
+        if not ttl or path.startswith("/experiment/"):
+            # Legacy column URLs carry no project scope; do not reuse them across projects.
+            return load()
+        key = (
+            self._cache_key,
+            session.generation,
+            method,
+            path,
+            json.dumps([params, body], sort_keys=True),
+        )
+        return _DATA.get(
+            key,
+            ttl if family == "log" else (20 if method == "GET" and not params else ttl),
+            load,
+            family,
+        )
+
+    def _authenticated(self, method, path, body, params, session, family):
+        for attempt in range(2):
+            try:
+                return self._request(
+                    method,
+                    path,
+                    body=body,
+                    params=params,
+                    headers={"Cookie": f"sid={session.sid}"},
+                    family=family,
+                )
+            except SwanLabError as exc:
+                if exc.status not in (401, 403):
+                    raise
+                with _SESSIONS.lock:
+                    cached = _SESSIONS.values.get(self._cache_key)
+                    if cached and cached[1] is session:
+                        del _SESSIONS.values[self._cache_key]
+                if attempt:
+                    raise
+                session = self.session()
+
+    def _paged(self, path: str, limit: int, *keys: str, family=None) -> Iterator[dict]:
         remaining, page = limit, 1
         size = 10 if limit <= 10 else (20 if limit <= 20 else 50)
         while remaining > 0:
-            payload = self.request("GET", path, params={"page": page, "size": size})
+            payload = self.request(
+                "GET", path, params={"page": page, "size": size}, family=family
+            )
             rows = _list(payload, *keys)
             for row in rows[:remaining]:
                 if isinstance(row, dict):
@@ -283,19 +418,34 @@ class CloudClient:
 
     def run_refs(self, project: str, limit: int) -> tuple[str, list[dict]]:
         path, project_id = self.project(project)
+        # Listing rows must neither join an in-flight detail read nor certify its result.
         return project_id, list(
             self._paged(f"{path}/runs", limit, "runs", "experiments")
         )
 
     def run_ref(self, project: str, run_id: str) -> tuple[str, dict]:
         path, project_id = self.project(project)
-        return project_id, self.run_at(path, run_id)
+        return project_id, _REFS.get(
+            (self._cache_key, self.session().generation, path, run_id),
+            10,
+            lambda: self.run_at(path, run_id),
+        )
 
     def run_at(self, project_path: str, run_id: str) -> dict:
-        data = obj(self.request("GET", f"{project_path}/runs/{_segment(run_id)}"))
-        if not data:
-            raise SwanLabError("SwanLab run not found", 404)
-        return data if self.run_id(data) else data | {"run_id": run_id}
+        ref_key = (self._cache_key, self.session().generation, project_path, run_id)
+
+        def validate(data):
+            if not isinstance(data, dict) or not data:
+                raise SwanLabError("SwanLab run resource not found (404)", 404)
+            return data if self.run_id(data) else data | {"run_id": run_id}
+
+        row = validate(
+            self.request(
+                "GET", f"{project_path}/runs/{_segment(run_id)}", validate=validate
+            )
+        )
+        _REFS.seed(ref_key, 10, row)
+        return row
 
     @staticmethod
     def run_id(raw: dict) -> str:
@@ -321,19 +471,29 @@ class CloudClient:
         return result
 
     def keys(self, project_id: str, raw: dict, kind: str) -> list[str]:
-        ref = self.ref(project_id, raw)
+        return self.inventory(project_id, [raw], kind)
+
+    def inventory(self, project_id: str, rows: list[dict], kind: str) -> list[str]:
+        refs = [self.ref(project_id, row) for row in rows]
         try:
             payload = self.request(
                 "POST",
                 f"/house/metrics/{kind}/keys",
-                body={"experiments": [ref], "limit": 2000, "cursor": ""},
+                body={"experiments": refs, "limit": 2000, "cursor": ""},
             )
         except SwanLabError as exc:
             if exc.status != 404:
                 raise
             # Newer SwanLab releases expose the same key inventory through columns.
-            columns = self._paged(
-                f"/experiment/{_segment(ref['experimentId'])}/column", 1000, "columns"
+            columns = (
+                col
+                for ref in refs
+                for col in self._paged(
+                    f"/experiment/{_segment(ref['experimentId'])}/column",
+                    1000,
+                    "columns",
+                    family=kind,
+                )
             )
             column_types = (
                 {"FLOAT", "SCALAR", "NUMBER", "INT"}
@@ -345,8 +505,14 @@ class CloudClient:
                 for entry in columns
                 if str(entry.get("type", "")).upper() in column_types
             ]
-        if isinstance(payload, dict) and ref["experimentId"] in payload:
-            payload = payload[ref["experimentId"]]
+        if isinstance(payload, dict) and any(
+            ref["experimentId"] in payload for ref in refs
+        ):
+            payload = [
+                key
+                for ref in refs
+                for key in _list(payload.get(ref["experimentId"]), "keys", "columns")
+            ]
         names = []
         for row in _list(payload, "keys", "columns"):
             key = (
@@ -411,7 +577,8 @@ class CloudClient:
                 columns[ref["experimentId"], key] = ref | {"key": key}
         pairs = list(columns)
         result: dict[str, dict[str, tuple[Point, ...]]] = {}
-        for offset in range(0, len(pairs), _MAX_METRIC_KEY_BATCH_SIZE):
+
+        def fetch(offset):
             batch = pairs[offset : offset + _MAX_METRIC_KEY_BATCH_SIZE]
             payload = self.request(
                 "POST",
@@ -424,7 +591,10 @@ class CloudClient:
                     "num": num,
                 },
             )
-            for (run_id, key), rows in _series_by_experiment(payload, batch).items():
+            return _series_by_experiment(payload, batch)
+
+        for values in parallel(fetch, range(0, len(pairs), _MAX_METRIC_KEY_BATCH_SIZE)):
+            for (run_id, key), rows in values.items():
                 result.setdefault(run_id, {})[key] = _points(rows)
         return result
 
@@ -432,11 +602,13 @@ class CloudClient:
         self, project_id: str, raw: dict, key: str, step: int | None
     ) -> tuple[list[int], int | None, list[Sample]]:
         body = self._columns(project_id, raw, [key])
+        unavailable = False
         try:
             available = self.request("POST", "/house/metrics/media", body=body)
         except SwanLabError as exc:
             if exc.status not in (400, 404, 422):
                 raise
+            unavailable = True
             available = None
         buckets = _media_buckets(available, key)
         if not buckets or len(buckets) == 1:
@@ -447,6 +619,8 @@ class CloudClient:
                     if entries or available_step not in buckets:
                         buckets[available_step] = entries
             except SwanLabError as exc:
+                if unavailable and exc.status == 404:
+                    raise
                 if exc.status != 404:
                     if not buckets or exc.status not in (400, 422):
                         raise
@@ -663,10 +837,10 @@ def _series_by_experiment(
             keyed = _series_by_key(data[run_id], [key])
             if key in keyed:
                 indexed[run_id, key] = keyed[key]
-    if not indexed and not has_ids and len(pairs) == 1:
-        # Some single-column responses omit the experiment identifier.
-        run_id, key = pairs[0]
-        for name, points in _series_by_key(payload, [key]).items():
+    if not indexed and not has_ids and pairs and len({rid for rid, _ in pairs}) == 1:
+        # Without experiment IDs attribution is safe only when all columns belong to one run.
+        run_id = pairs[0][0]
+        for name, points in _series_by_key(payload, [k for _, k in pairs]).items():
             indexed[run_id, name] = points
     return indexed
 

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 import weakref
@@ -16,6 +15,7 @@ from kohakuterrarium.modules.tool.base import (
 from kohakuterrarium.terrarium.channels.channels import TERRARIUM_ENGINE_KEY
 
 from .analysis import config_diff
+from .cache import offload
 from .service import Service, run_json
 from .settings import Scope, SwanLabError, allowed_roots, load_settings
 
@@ -32,6 +32,8 @@ def _scope(context: ToolContext) -> Scope:
     )
     if isinstance(engine, weakref.ReferenceType):
         engine = engine()
+        if engine is None:
+            raise SwanLabError("SwanLab cannot resolve this creature's user scope", 403)
     if engine is not None:
         session_dir = getattr(engine, "_session_dir", None)
         if session_dir:
@@ -88,7 +90,7 @@ class _Reader(BaseTool):
         if context is None:
             return ToolResult(error="SwanLab requires a creature context")
         try:
-            return await asyncio.to_thread(self._read, args, context)
+            return await offload(self._read, args, context)
         except SwanLabError as exc:
             return ToolResult(error=str(exc))
         except Exception as exc:  # noqa: BLE001 - Never let the framework echo upstream error text.

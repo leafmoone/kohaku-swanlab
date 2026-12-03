@@ -3,7 +3,9 @@ from __future__ import annotations
 import json
 import netrc
 import os
+from collections import OrderedDict
 from dataclasses import asdict, dataclass, field, replace
+from hashlib import sha256
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from threading import Lock
@@ -14,6 +16,56 @@ from kohakuterrarium.utils.config_dir import config_dir
 API_HOST = "https://api.swanlab.cn"
 WEB_HOST = "https://swanlab.cn"
 _LOCK = Lock()
+_PUBLIC_LOCK = Lock()
+_PUBLIC = OrderedDict()
+_GENERATIONS = {}
+
+
+def public_scope(scope):
+    user, root = scope.scope_key, os.environ.get("KT_CONFIG_DIR")
+    return (
+        user,
+        scope.multi_user and scope.is_admin,
+        scope.workspace,
+        root,
+        _GENERATIONS.get((user, root), 0),
+    )
+
+
+def known_public(scope):
+    with _PUBLIC_LOCK:
+        return _PUBLIC.get(public_scope(scope))
+
+
+def identity_for(settings, key):
+    return (
+        settings.credential_era,
+        settings.api_host,
+        settings.active_source,
+        settings.active_project,
+        sha256(key.encode()).digest(),
+    )
+
+
+def remember_public(scope, settings, key, source):
+    from .models import clean, obj
+
+    identity = identity_for(settings, key)
+    slot = public_scope(scope)
+    if settings.credential_era < slot[-1]:
+        return
+    with _PUBLIC_LOCK:
+        old = _PUBLIC.get(slot)
+        if old and (old[0] == identity or old[0][0] > identity[0]):
+            return
+    value = obj(clean(public_settings(settings, key, source, ""), (key,)))
+    with _PUBLIC_LOCK:
+        old = _PUBLIC.get(slot)
+        if not old or old[0][0] <= identity[0]:
+            _PUBLIC[slot] = identity, value
+            _PUBLIC.move_to_end(slot)
+            if len(_PUBLIC) > 256:
+                _PUBLIC.popitem(last=False)
 
 
 class SwanLabError(Exception):
@@ -52,6 +104,7 @@ class Settings:
     active_source: str = "local"
     active_project: str = ""
     poll_interval_sec: int = 15
+    credential_era: int = 0
 
 
 def source_name(value: object) -> str:
@@ -192,10 +245,14 @@ def load_settings(scope: Scope) -> Settings:
         return Settings()
     except (OSError, ValueError):
         raise SwanLabError("Could not read SwanLab settings", 500) from None
-    return update_settings(Settings(), payload, scope)
+    settings = update_settings(Settings(), payload, scope)
+    era = payload.get("credential_era", 0)
+    if type(era) is not int or era < 0:
+        raise SwanLabError("Could not read SwanLab settings", 500)
+    return replace(settings, credential_era=era)
 
 
-def save_settings(scope: Scope, payload: dict) -> Settings:
+def save_settings(scope: Scope, payload: dict, *, before_commit=None) -> Settings:
     with _LOCK:
         settings = update_settings(load_settings(scope), payload, scope)
         if (
@@ -205,6 +262,7 @@ def save_settings(scope: Scope, payload: dict) -> Settings:
             and not settings.local_roots
         ):
             settings = replace(settings, default_source="cloud", active_source="cloud")
+        settings = replace(settings, credential_era=settings.credential_era + 1)
         path = settings_path(scope)
         temporary = None
         try:
@@ -215,12 +273,19 @@ def save_settings(scope: Scope, payload: dict) -> Settings:
                 temporary = Path(stream.name)
                 temporary.chmod(0o600)
                 json.dump(asdict(settings), stream, ensure_ascii=False)
+            if before_commit is not None:
+                before_commit()
             temporary.replace(path)
         except OSError:
             raise SwanLabError("Could not save SwanLab settings", 500) from None
         finally:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
+        _GENERATIONS[scope.scope_key, os.environ.get("KT_CONFIG_DIR")] = (
+            settings.credential_era
+        )
+        key, source = credentials(settings, scope)
+        remember_public(scope, settings, key, source)
         return settings
 
 
@@ -260,7 +325,11 @@ def credentials(settings: Settings, scope: Scope) -> tuple[str, str]:
 def public_settings(
     settings: Settings, key: str, key_source: str, username: str
 ) -> dict:
-    result = {k: v for k, v in asdict(settings).items() if k != "api_key"}
+    result = {
+        k: v
+        for k, v in asdict(settings).items()
+        if k not in ("api_key", "credential_era")
+    }
     return result | {
         "local_roots": list(settings.local_roots),
         "has_api_key": bool(key),

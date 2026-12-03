@@ -32,6 +32,8 @@
   "studio.runsClear": "清空",
   "studio.runsEmpty": "目前專案下暫無實驗。",
   "studio.selectRunsPrompt": "請在左側勾選 1 到 6 個實驗，以同屏對比收斂曲線、Sample 演化、超參差異與訓練健檢。",
+  "studio.overviewLoading": "正在同步概覽...",
+  "studio.overviewDegraded": "概覽同步降級",
   "studio.tabCurves": "收斂曲線",
   "studio.tabSamples": "Sample 步進畫廊",
   "studio.tabConfig": "超參對比",
@@ -53,6 +55,7 @@
   "samples.noKeys": "所選實驗暫未記錄任何媒體樣本（影像 / 音訊 / 文字）。",
   "samples.noItems": "目前 Step 暫無樣本產物。",
   "samples.loading": "正在載入樣本...",
+  "samples.loadFailed": "載入樣本產物失敗。",
   "samples.lightboxClose": "關閉 [ESC]",
   "config.diffOnly": "僅顯示差異項",
   "config.searchPlaceholder": "搜尋參數名或指標名...",
@@ -72,6 +75,9 @@
   "diag.logsRefresh": "重新整理尾部日誌",
   "diag.logsEmpty": "該實驗暫無可顯示的日誌行。",
   "diag.logsLinesCount": "共 {count} 行",
+  "diag.logsLoadFailed": "載入終端日誌失敗。",
+  "diag.logsUpdatedAt": "更新於 {time}",
+  "diag.logsLiveBadge": "即時",
   "settings.groupCloudTitle": "SwanLab 雲端連線",
   "settings.groupCloudDesc": "設定唯讀 SwanLab 雲端憑證或私有化部署位址。API Key 安全持久化，絕不明文回顯。",
   "settings.apiKeyTitle": "SwanLab API Key",
@@ -103,5 +109,6 @@
   "settings.toastSaved": "SwanLab 設定已儲存。",
   "settings.toastKeyCleared": "已清除儲存的 API Key。",
   "settings.testOk": "連線成功：{host}（@{username}）",
-  "settings.testFailed": "連線失敗：{message}"
+  "settings.testFailed": "連線失敗：{message}",
+  "settings.loadingSaved": "正在讀取已儲存設定..."
 }

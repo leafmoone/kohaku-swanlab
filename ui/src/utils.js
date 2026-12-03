@@ -163,6 +163,13 @@ export function formatConfigValue(value) {
 }
 
 /**
+ * Resolve the canonical backend project source ("local" | "cloud").
+ */
+export function resolveProjectSource(project) {
+  return project && project.source === "cloud" ? "cloud" : "local"
+}
+
+/**
  * Resolve the canonical backend project identifier (preferring id, then path, then name).
  */
 export function resolveProjectKey(project) {
@@ -171,6 +178,42 @@ export function resolveProjectKey(project) {
   if (typeof project.path === "string" && project.path.trim()) return project.path.trim()
   if (typeof project.name === "string" && project.name.trim()) return project.name.trim()
   return ""
+}
+
+/**
+ * Build a composite source-scoped project key ("source:projectKey") to prevent local/cloud collisions.
+ */
+export function makeCompositeProjectKey(source, projectKey) {
+  const cleanKey = typeof projectKey === "string" ? projectKey.trim() : ""
+  if (!cleanKey) return ""
+  const cleanSource = source === "cloud" ? "cloud" : source === "local" ? "local" : ""
+  return cleanSource ? `${cleanSource}:${cleanKey}` : cleanKey
+}
+
+/**
+ * Parse a composite project key back into { source, projectKey }.
+ */
+export function parseCompositeProjectKey(compositeKey) {
+  if (typeof compositeKey !== "string" || !compositeKey.trim()) {
+    return { source: "", projectKey: "" }
+  }
+  const trimmed = compositeKey.trim()
+  if (trimmed.startsWith("local:")) {
+    return { source: "local", projectKey: trimmed.slice(6).trim() }
+  }
+  if (trimmed.startsWith("cloud:")) {
+    return { source: "cloud", projectKey: trimmed.slice(6).trim() }
+  }
+  return { source: "", projectKey: trimmed }
+}
+
+/**
+ * Resolve the composite key directly from a project record.
+ */
+export function resolveCompositeProjectKey(project) {
+  const key = resolveProjectKey(project)
+  if (!key) return ""
+  return makeCompositeProjectKey(resolveProjectSource(project), key)
 }
 
 /**
@@ -469,19 +512,56 @@ export function buildDiagnosticBrief(compareData, overview) {
 }
 
 /**
- * Extract a clear error message from an Axios/fetch/owner error.
+ * Return true when an error represents a deliberately aborted or canceled request.
+ */
+export function isAbortError(err) {
+  if (!err || typeof err !== "object") return false
+  return err.name === "AbortError" || err.name === "CanceledError" || err.code === "ERR_CANCELED"
+}
+
+/**
+ * Format an epoch timestamp (seconds or milliseconds) as local HH:MM:SS text.
+ */
+export function formatRefreshTime(epochMs) {
+  const numeric = Number(epochMs)
+  if (!Number.isFinite(numeric) || numeric <= 0) return ""
+  const ms = numeric < 1e12 ? numeric * 1000 : numeric
+  const dateObj = new Date(ms)
+  if (Number.isNaN(dateObj.getTime())) return ""
+  const hh = String(dateObj.getHours()).padStart(2, "0")
+  const mm = String(dateObj.getMinutes()).padStart(2, "0")
+  const ss = String(dateObj.getSeconds()).padStart(2, "0")
+  return `${hh}:${mm}:${ss}`
+}
+
+/**
+ * Extract a clear error message from an Axios/fetch/owner error including HTTP status when present.
  */
 export function extractApiError(err, fallbackText) {
   if (!err) return fallbackText
   if (typeof err === "string" && err.trim()) return err.trim()
+  const rawStatus =
+    err.status !== undefined && err.status !== null
+      ? Number(err.status)
+      : err.response && err.response.status !== undefined && err.response.status !== null
+        ? Number(err.response.status)
+        : NaN
+  const statusTag = Number.isFinite(rawStatus) && rawStatus > 0 ? `HTTP ${rawStatus}` : ""
+
+  let detail = ""
   if (err.response && err.response.data) {
     if (typeof err.response.data.detail === "string" && err.response.data.detail.trim()) {
-      return err.response.data.detail.trim()
-    }
-    if (typeof err.response.data.message === "string" && err.response.data.message.trim()) {
-      return err.response.data.message.trim()
+      detail = err.response.data.detail.trim()
+    } else if (typeof err.response.data.message === "string" && err.response.data.message.trim()) {
+      detail = err.response.data.message.trim()
     }
   }
-  if (typeof err.message === "string" && err.message.trim()) return err.message.trim()
-  return fallbackText
+  if (!detail && typeof err.message === "string" && err.message.trim()) {
+    detail = err.message.trim()
+  }
+  if (!detail) return statusTag || fallbackText
+  if (statusTag && !detail.includes(statusTag)) {
+    return `${detail} (${statusTag})`
+  }
+  return detail
 }

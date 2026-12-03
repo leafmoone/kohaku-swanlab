@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from concurrent.futures import ThreadPoolExecutor
+import time
 from dataclasses import asdict
 from functools import cached_property
 from pathlib import Path
@@ -16,8 +16,9 @@ from .analysis import (
     stats,
     worst,
 )
+from .cache import DEADLINE, Cache, parallel, trace
 from .cloud_client import CloudClient, scalar_metric_keys
-from .local_reader import local_media, local_runs, sample_link
+from .local_reader import detail, local_media, local_runs, sample_link
 from .models import Run, Sample, clean, obj
 from .settings import (
     Scope,
@@ -25,7 +26,11 @@ from .settings import (
     SwanLabError,
     allowed_roots,
     credentials,
+    identity_for,
+    load_settings,
+    public_scope,
     public_settings,
+    remember_public,
     source_name,
 )
 
@@ -49,15 +54,32 @@ class Service:
         self.settings = settings
         self.key, self.key_source = credentials(settings, scope)
 
+        self._details = {}
+        self.identity = identity_for(settings, self.key)
+        self.namespace = (*public_scope(scope), *self.identity)
+
+    @classmethod
+    def open(cls, scope):
+        service = cls(scope, load_settings(scope))
+        remember_public(scope, service.settings, service.key, service.key_source)
+        return service
+
     @cached_property
     def local(self) -> tuple[Run, ...]:
-        return local_runs(allowed_roots(self.settings, self.scope))
+        return local_runs(
+            allowed_roots(self.settings, self.scope), self.namespace, light=True
+        )
 
     def cloud(self) -> CloudClient:
-        return CloudClient(self.settings.api_host, self.key, self.scope.scope_key)
+        return CloudClient(
+            self.settings.api_host,
+            self.key,
+            self.scope.scope_key,
+            era=self.settings.credential_era,
+        )
 
-    def json(self, value):
-        return clean(value, (self.key,))
+    def json(self, value: dict) -> dict:
+        return obj(clean(value, (self.key,)))
 
     def source(self, source: str) -> str:
         return self.settings.default_source if source == "auto" else source_name(source)
@@ -68,10 +90,37 @@ class Service:
                 return cloud.projects()
         if source != "auto":
             source_name(source)
+        roots = allowed_roots(self.settings, self.scope)
+        projects = list(
+            _PROJECTS.get(
+                (self.namespace, "local", roots),
+                2.5,
+                lambda: self._local_projects(roots),
+            )
+        )
+        if source == "auto" and self.key:
+            try:
+                with self.cloud() as cloud:
+                    projects.extend(cloud.projects())
+            except SwanLabError as exc:
+                LOG.warning(
+                    "Could not list SwanLab cloud projects (status %s)", exc.status
+                )
+        return projects
+
+    def _hydrate(self, descriptor, roots):
+        if descriptor.directory not in self._details:
+            self._details[descriptor.directory] = detail(
+                descriptor, roots, self.namespace
+            )
+        return self._details[descriptor.directory]
+
+    def _local_projects(self, roots):
         groups: dict[str, list[Run]] = {}
-        for run in self.local:
+        for descriptor in self.local:
+            run = self._hydrate(descriptor, roots)
             groups.setdefault(run.project, []).append(run)
-        projects = [
+        return [
             {
                 "id": project,
                 "name": project,
@@ -84,15 +133,6 @@ class Service:
             }
             for project, runs in groups.items()
         ]
-        if source == "auto" and self.key:
-            try:
-                with self.cloud() as cloud:
-                    projects.extend(cloud.projects())
-            except SwanLabError as exc:
-                LOG.warning(
-                    "Could not list SwanLab cloud projects (status %s)", exc.status
-                )
-        return projects
 
     def local_run(self, project: str, run_id: str) -> Run:
         run = next(
@@ -105,59 +145,47 @@ class Service:
         )
         if run is None:
             raise SwanLabError("Local SwanLab run not found", 404)
-        return run
+        return self._hydrate(run, allowed_roots(self.settings, self.scope))
 
     def runs(
         self, source: str, project: str, limit: int, overview: bool = False
     ) -> tuple[Run, ...]:
         if self.source(source) == "local":
-            return tuple(run for run in self.local if run.project == project)[:limit]
+            roots = allowed_roots(self.settings, self.scope)
+            return tuple(
+                self._hydrate(run, roots)
+                for run in [r for r in self.local if r.project == project][:limit]
+            )
         with self.cloud() as cloud:
             project_id, rows = cloud.run_refs(project, limit)
-            summaries = cloud.summaries(project_id, rows)
-            keyed_rows = [(rid, row) for row in rows if (rid := cloud.run_id(row))]
-
-            def describe(
-                item: tuple[str, dict],
-            ) -> tuple[str, dict, dict, list[str], list[str]]:
-                rid, row = item
-                if not overview and "profile" not in row:
-                    row = row | cloud.run_at(cloud.project_path(project), rid)
-                summary = obj(summaries.get(rid)) or obj(row.get("summary"))
-                scalar = scalar_metric_keys(summary)
-                media = []
-                if not overview:
-                    scalar = scalar_metric_keys(
-                        set(scalar) | set(cloud.keys(project_id, row, "scalar"))
-                    )
-                    media = cloud.keys(project_id, row, "media")
-                return rid, row, summary, scalar, media
-
-            if overview or len(keyed_rows) <= 1:
-                described = list(map(describe, keyed_rows))
-            else:
-                # The keys API merges multiple experiments into one inventory.
-                # Keep per-run inventories without serializing their lookups.
-                with ThreadPoolExecutor(max_workers=4) as workers:
-                    described = list(workers.map(describe, keyed_rows))
-            primary = cloud.batch_primary_series(
-                project_id,
-                [
-                    (row, key)
-                    for _, row, summary, scalar, _ in described
-                    if (key := primary_key(scalar_metric_keys(summary) or scalar))
-                ],
+            summaries = cloud.summaries(project_id, rows) if overview else {}
+            described = [
+                (row, obj(summaries.get(cloud.run_id(row))) or obj(row.get("summary")))
+                for row in rows
+                if cloud.run_id(row)
+            ]
+            primary = (
+                cloud.batch_primary_series(
+                    project_id,
+                    [
+                        (row, key)
+                        for row, summary in described
+                        if (key := primary_key(scalar_metric_keys(summary)))
+                    ],
+                )
+                if overview
+                else {}
             )
             return tuple(
                 cloud.to_run(
                     project,
                     row,
                     summary,
-                    (dict.fromkeys(scalar, ()) if not overview else {})
-                    | primary.get(rid, {}),
-                    {key: {} for key in media},
+                    dict.fromkeys(scalar_metric_keys(summary), ())
+                    | primary.get(cloud.run_id(row), {}),
+                    {},
                 )
-                for rid, row, summary, scalar, media in described
+                for row, summary in described
             )
 
     def selected_runs(
@@ -200,9 +228,44 @@ class Service:
         max_points: int,
         x_axis: str,
     ) -> dict:
-        return comparison(
-            self.selected_runs(source, project, run_ids), keys, max_points, x_axis
-        )
+        if self.source(source) == "local":
+            return comparison(
+                self.selected_runs(source, project, run_ids), keys, max_points, x_axis
+            )
+        token = DEADLINE.set(DEADLINE.get() or time.monotonic() + 12)
+        try:
+            with self.cloud() as cloud:
+                path, pid = parallel(cloud.project, [project])[0]
+                rows = parallel(
+                    lambda rid: cloud.run_at(path, rid), dict.fromkeys(run_ids)
+                )
+                scalar, media = parallel(
+                    lambda kind: cloud.inventory(pid, rows, kind), ["scalar", "media"]
+                )
+                scalar = scalar_metric_keys(
+                    set(scalar).union(*(obj(row.get("summary")).keys() for row in rows))
+                )
+                wanted = (
+                    [k for k in dict.fromkeys(keys) if k in scalar]
+                    if keys is not None
+                    else sorted(scalar, key=lambda k: (k != primary_key(scalar), k))[:6]
+                )
+                series = cloud.batch_primary_series(
+                    pid, [(r, k) for r in rows for k in wanted], num=1500
+                )
+                runs = [
+                    cloud.to_run(
+                        project,
+                        r,
+                        obj(r.get("summary")),
+                        dict.fromkeys(scalar, ()) | series.get(cloud.run_id(r), {}),
+                        {k: {} for k in media},
+                    )
+                    for r in rows
+                ]
+                return comparison(runs, keys, max_points, x_axis)
+        finally:
+            DEADLINE.reset(token)
 
     def samples(
         self, source: str, project: str, run_id: str, key: str, step: int | None
@@ -250,15 +313,25 @@ class Service:
                 total, lines = cloud.logs(project_id, row, level, tail)
         else:
             run = self.local_run(project, run_id)
-            filtered = tuple(
-                line for line in run.logs if level == "ALL" or line.level == level
-            )
-            total, lines = len(filtered), filtered[-tail:]
+            errors = level == "ERROR"
+            total = run.log_counts[int(errors)]
+            lines = (run.log_errors if errors else run.logs)[-tail:]
         return {
+            "logState": "empty" if not total else "ready",
             "run_id": run_id,
             "total_lines": total,
             "lines": [asdict(line) for line in lines],
         }
+
+    def public(self):
+        return self.json(
+            public_settings(
+                self.settings,
+                self.key,
+                self.key_source,
+                self.cloud().cached_username() if self.key else "",
+            )
+        )
 
     def state(self, username: str = "") -> dict:
         if not username and self.key:
@@ -286,6 +359,7 @@ class Service:
         )
 
     def overview(self, source: str) -> dict:
+        started = time.monotonic()
         if source == "cloud" and not self.key:
             return empty_overview(
                 "Set a SwanLab API key to view cloud experiments.", "warn"
@@ -296,8 +370,9 @@ class Service:
                 (p for p in projects if p["id"] == self.settings.active_project), None
             )
             if source == "local":
+                roots = allowed_roots(self.settings, self.scope)
                 all_runs = tuple(
-                    run
+                    self._hydrate(run, roots)
                     for run in self.local
                     if not selected or run.project == selected["id"]
                 )
@@ -315,8 +390,9 @@ class Service:
                         p["alert_count"],
                         sum(_diagnostic(run)["level"] != "ok" for run in relevant),
                     )
-        except SwanLabError as exc:
-            return empty_overview(str(exc), "warn")
+        except SwanLabError:
+            trace("overview", "overview", started, outcome="degraded")
+            raise
         runs = sorted(all_runs, key=lambda run: run.updated_at, reverse=True)
         recent = [_recent(run, source) for run in runs[:12]]
         running = sum(run.state == "running" for run in runs)
@@ -388,8 +464,22 @@ def _cloud_run(
     return cloud.to_run(project, row, summary, series, {key: {} for key in media})
 
 
+_DERIVED = Cache(512)
+_PROJECTS = Cache(128)
+
+
+def _derived(run, suffix, compute):
+    return (
+        _DERIVED.get((run.signature, *suffix), 30, compute)
+        if run.signature
+        else compute()
+    )
+
+
 def _diagnostic(run: Run) -> dict:
-    return diagnose_run(run.state, run.series)
+    return _derived(
+        run, ("diagnostic", run.state), lambda: diagnose_run(run.state, run.series)
+    )
 
 
 def _recent(run: Run, source: str) -> dict:
@@ -405,10 +495,16 @@ def _recent(run: Run, source: str) -> dict:
         "latest_step": run.latest_step,
         "primary_metric_key": key,
         "primary_metric_latest": points[-1].json()["value"] if points else None,
-        "sparkline": [
-            p.value
-            for p in lttb(tuple(p for p in points if p.json()["value"] is not None), 36)
-        ],
+        "sparkline": _derived(
+            run,
+            ("sparkline", key, 36),
+            lambda: [
+                p.value
+                for p in lttb(
+                    tuple(p for p in points if p.json()["value"] is not None), 36
+                )
+            ],
+        ),
         "alert_level": diag["level"],
         "alert_summary": diag["findings"][0]["detail"] if diag["findings"] else "",
     }
@@ -427,9 +523,22 @@ def empty_overview(headline: str = "No SwanLab runs found.", level: str = "ok") 
     }
 
 
+def _duration(run):
+    from .models import timestamp
+
+    start, end = timestamp(run.created_at), timestamp(run.finished_at or run.updated_at)
+    return max(0, end - start) if start is not None and end is not None else None
+
+
 def run_json(run: Run) -> dict:
     diag = _diagnostic(run)
     return {
+        "id": run.run_id,
+        "source": "local" if run.directory else "cloud",
+        "project": run.project,
+        "createdAt": run.created_at,
+        "finishedAt": run.finished_at,
+        "duration": _duration(run),
         "run_id": run.run_id,
         "name": run.name,
         "state": run.state,
@@ -464,10 +573,16 @@ def comparison(
     config = config_diff({run.run_id: run.config for run in runs})
     curves = {
         key: {
-            run.run_id: {
-                "points": [p.json() for p in lttb(run.series[key], max_points, x_axis)],
-                "stats": stats(run.series[key]),
-            }
+            run.run_id: _derived(
+                run,
+                ("curve", key, max_points, x_axis),
+                lambda run=run, key=key: {
+                    "points": [
+                        p.json() for p in lttb(run.series[key], max_points, x_axis)
+                    ],
+                    "stats": stats(run.series[key]),
+                },
+            )
             for run in runs
             if run.series.get(key)
         }

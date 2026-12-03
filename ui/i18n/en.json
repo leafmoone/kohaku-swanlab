@@ -32,6 +32,8 @@
   "studio.runsClear": "Clear",
   "studio.runsEmpty": "No runs in this project.",
   "studio.selectRunsPrompt": "Select 1 to 6 experiments on the left to compare curves, samples, configs, and diagnostics.",
+  "studio.overviewLoading": "Syncing overview...",
+  "studio.overviewDegraded": "Overview sync degraded",
   "studio.tabCurves": "Curves",
   "studio.tabSamples": "Samples",
   "studio.tabConfig": "Config Diff",
@@ -53,6 +55,7 @@
   "samples.noKeys": "No sample media keys logged in the selected experiments.",
   "samples.noItems": "No sample artifacts at this step.",
   "samples.loading": "Loading samples...",
+  "samples.loadFailed": "Failed to load sample artifacts.",
   "samples.lightboxClose": "Close [ESC]",
   "config.diffOnly": "Diff Only",
   "config.searchPlaceholder": "Search parameter or metric...",
@@ -72,6 +75,9 @@
   "diag.logsRefresh": "Refresh Logs",
   "diag.logsEmpty": "No log lines available for this run.",
   "diag.logsLinesCount": "{count} lines",
+  "diag.logsLoadFailed": "Failed to load terminal logs.",
+  "diag.logsUpdatedAt": "Updated {time}",
+  "diag.logsLiveBadge": "Live",
   "settings.groupCloudTitle": "SwanLab Cloud Connection",
   "settings.groupCloudDesc": "Configure read-only SwanLab Cloud API credentials or self-hosted endpoints. Keys are stored securely and never echoed in plaintext.",
   "settings.apiKeyTitle": "API Key",
@@ -103,5 +109,6 @@
   "settings.toastSaved": "SwanLab settings saved.",
   "settings.toastKeyCleared": "Saved API key cleared.",
   "settings.testOk": "Connected to {host} as @{username}",
-  "settings.testFailed": "Connection failed: {message}"
+  "settings.testFailed": "Connection failed: {message}",
+  "settings.loadingSaved": "Loading saved configuration..."
 }

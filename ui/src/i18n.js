@@ -41,6 +41,8 @@ export const BUNDLES = Object.freeze({
     "studio.runsClear": "Clear",
     "studio.runsEmpty": "No runs in this project.",
     "studio.selectRunsPrompt": "Select 1 to 6 experiments on the left to compare curves, samples, configs, and diagnostics.",
+    "studio.overviewLoading": "Syncing overview...",
+    "studio.overviewDegraded": "Overview sync degraded",
 
     "studio.tabCurves": "Curves",
     "studio.tabSamples": "Samples",
@@ -65,6 +67,7 @@ export const BUNDLES = Object.freeze({
     "samples.noKeys": "No sample media keys logged in the selected experiments.",
     "samples.noItems": "No sample artifacts at this step.",
     "samples.loading": "Loading samples...",
+    "samples.loadFailed": "Failed to load sample artifacts.",
     "samples.lightboxClose": "Close [ESC]",
 
     "config.diffOnly": "Diff Only",
@@ -86,6 +89,9 @@ export const BUNDLES = Object.freeze({
     "diag.logsRefresh": "Refresh Logs",
     "diag.logsEmpty": "No log lines available for this run.",
     "diag.logsLinesCount": "{count} lines",
+    "diag.logsLoadFailed": "Failed to load terminal logs.",
+    "diag.logsUpdatedAt": "Updated {time}",
+    "diag.logsLiveBadge": "Live",
 
     "settings.groupCloudTitle": "SwanLab Cloud Connection",
     "settings.groupCloudDesc": "Configure read-only SwanLab Cloud API credentials or self-hosted endpoints. Keys are stored securely and never echoed in plaintext.",
@@ -120,6 +126,7 @@ export const BUNDLES = Object.freeze({
     "settings.toastKeyCleared": "Saved API key cleared.",
     "settings.testOk": "Connected to {host} as @{username}",
     "settings.testFailed": "Connection failed: {message}",
+    "settings.loadingSaved": "Loading saved configuration...",
   }),
   "zh-CN": Object.freeze({
     "nav.studio": "SwanLab",
@@ -158,6 +165,8 @@ export const BUNDLES = Object.freeze({
     "studio.runsClear": "清空",
     "studio.runsEmpty": "当前项目下暂无实验。",
     "studio.selectRunsPrompt": "请在左侧勾选 1 到 6 个实验，以同屏对比收敛曲线、Sample 演化、超参差异与训练体检。",
+    "studio.overviewLoading": "正在同步概览...",
+    "studio.overviewDegraded": "概览同步降级",
 
     "studio.tabCurves": "收敛曲线",
     "studio.tabSamples": "Sample 步进画廊",
@@ -182,6 +191,7 @@ export const BUNDLES = Object.freeze({
     "samples.noKeys": "所选实验暂未记录任何媒体样本（图像 / 音频 / 文本）。",
     "samples.noItems": "当前 Step 暂无样本产物。",
     "samples.loading": "正在加载样本...",
+    "samples.loadFailed": "加载样本产物失败。",
     "samples.lightboxClose": "关闭 [ESC]",
 
     "config.diffOnly": "仅显示差异项",
@@ -203,6 +213,9 @@ export const BUNDLES = Object.freeze({
     "diag.logsRefresh": "刷新尾部日志",
     "diag.logsEmpty": "该实验暂无可显示的日志行。",
     "diag.logsLinesCount": "共 {count} 行",
+    "diag.logsLoadFailed": "加载终端日志失败。",
+    "diag.logsUpdatedAt": "更新于 {time}",
+    "diag.logsLiveBadge": "实时",
 
     "settings.groupCloudTitle": "SwanLab 云端连接",
     "settings.groupCloudDesc": "配置只读 SwanLab 云端凭证或私有化部署地址。API Key 安全持久化，绝不明文回显。",
@@ -237,6 +250,7 @@ export const BUNDLES = Object.freeze({
     "settings.toastKeyCleared": "已清除保存的 API Key。",
     "settings.testOk": "连接成功：{host}（@{username}）",
     "settings.testFailed": "连接失败：{message}",
+    "settings.loadingSaved": "正在读取已保存设置...",
   }),
   "zh-TW": Object.freeze({
     "nav.studio": "SwanLab",
@@ -275,6 +289,8 @@ export const BUNDLES = Object.freeze({
     "studio.runsClear": "清空",
     "studio.runsEmpty": "目前專案下暫無實驗。",
     "studio.selectRunsPrompt": "請在左側勾選 1 到 6 個實驗，以同屏對比收斂曲線、Sample 演化、超參差異與訓練健檢。",
+    "studio.overviewLoading": "正在同步概覽...",
+    "studio.overviewDegraded": "概覽同步降級",
 
     "studio.tabCurves": "收斂曲線",
     "studio.tabSamples": "Sample 步進畫廊",
@@ -299,6 +315,7 @@ export const BUNDLES = Object.freeze({
     "samples.noKeys": "所選實驗暫未記錄任何媒體樣本（影像 / 音訊 / 文字）。",
     "samples.noItems": "目前 Step 暫無樣本產物。",
     "samples.loading": "正在載入樣本...",
+    "samples.loadFailed": "載入樣本產物失敗。",
     "samples.lightboxClose": "關閉 [ESC]",
 
     "config.diffOnly": "僅顯示差異項",
@@ -320,6 +337,9 @@ export const BUNDLES = Object.freeze({
     "diag.logsRefresh": "重新整理尾部日誌",
     "diag.logsEmpty": "該實驗暫無可顯示的日誌行。",
     "diag.logsLinesCount": "共 {count} 行",
+    "diag.logsLoadFailed": "載入終端日誌失敗。",
+    "diag.logsUpdatedAt": "更新於 {time}",
+    "diag.logsLiveBadge": "即時",
 
     "settings.groupCloudTitle": "SwanLab 雲端連線",
     "settings.groupCloudDesc": "設定唯讀 SwanLab 雲端憑證或私有化部署位址。API Key 安全持久化，絕不明文回顯。",
@@ -354,6 +374,7 @@ export const BUNDLES = Object.freeze({
     "settings.toastKeyCleared": "已清除儲存的 API Key。",
     "settings.testOk": "連線成功：{host}（@{username}）",
     "settings.testFailed": "連線失敗：{message}",
+    "settings.loadingSaved": "正在讀取已儲存設定...",
   }),
 })
 

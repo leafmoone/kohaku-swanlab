@@ -8,7 +8,13 @@
 
 import { Teleport, computed, defineComponent, h, onBeforeUnmount, onMounted, ref, watch } from "vue"
 
-import { resolveSampleMediaUrl, resolveStepIndex, stepAtOffset } from "./utils.js"
+import {
+  extractApiError,
+  isAbortError,
+  resolveSampleMediaUrl,
+  resolveStepIndex,
+  stepAtOffset,
+} from "./utils.js"
 
 export const SampleGallery = defineComponent({
   name: "SwanLabSampleGallery",
@@ -30,7 +36,30 @@ export const SampleGallery = defineComponent({
     const itemsB = ref([])
     const stepB = ref(null)
     const loading = ref(false)
+    const errorMessage = ref("")
     const lightboxItem = ref(null)
+
+    let samplesGen = 0
+    let activeController = null
+    let unmounted = false
+    let lastLoadedSelectionSig = ""
+
+    function abortActiveFetch() {
+      samplesGen += 1
+      if (activeController) {
+        activeController.abort()
+        activeController = null
+      }
+    }
+
+    function resetDisplayedSamples() {
+      availableSteps.value = []
+      currentStep.value = null
+      stepB.value = null
+      itemsA.value = []
+      itemsB.value = []
+      errorMessage.value = ""
+    }
 
     const apiBase = computed(() => props.store.apiBase())
 
@@ -62,57 +91,177 @@ export const SampleGallery = defineComponent({
         if (!runList.some((r) => r.run_id === runAId.value)) {
           runAId.value = runList[0].run_id
         }
-        if (runBId.value && !runList.some((r) => r.run_id === runBId.value)) {
+        if (runBId.value && (runBId.value === runAId.value || !runList.some((r) => r.run_id === runBId.value))) {
           runBId.value = ""
         }
       }
     }
 
-    async function loadSamples(requestedStep) {
-      if (!selectedKey.value || !runAId.value || !props.project) {
-        availableSteps.value = []
-        itemsA.value = []
-        itemsB.value = []
-        return
-      }
-      loading.value = true
-      try {
-        const resA = await props.store.fetchSamples(
-          props.source,
-          props.project,
-          runAId.value,
-          selectedKey.value,
-          requestedStep,
-        )
-        const steps = resA && Array.isArray(resA.available_steps) ? resA.available_steps : []
-        availableSteps.value = steps
-        currentStep.value =
-          resA && resA.step !== null && resA.step !== undefined
-            ? resA.step
-            : steps.length > 0
-              ? steps[steps.length - 1]
-              : null
-        itemsA.value = resA && Array.isArray(resA.items) ? resA.items : []
+    function applyPrimaryResponse(resA) {
+      const steps = resA && Array.isArray(resA.available_steps) ? resA.available_steps : []
+      const resolvedStep =
+        resA && resA.step !== null && resA.step !== undefined
+          ? resA.step
+          : steps.length > 0
+            ? steps[steps.length - 1]
+            : null
+      availableSteps.value = steps
+      currentStep.value = resolvedStep
+      itemsA.value = resA && Array.isArray(resA.items) ? resA.items : []
+      return resolvedStep
+    }
 
-        if (runBId.value && runBId.value !== runAId.value) {
-          const resB = await props.store.fetchSamples(
-            props.source,
-            props.project,
-            runBId.value,
-            selectedKey.value,
-            currentStep.value,
-          )
-          stepB.value = resB && resB.step !== null && resB.step !== undefined ? resB.step : null
-          itemsB.value = resB && Array.isArray(resB.items) ? resB.items : []
+    function applySecondaryResponse(resB) {
+      stepB.value = resB && resB.step !== null && resB.step !== undefined ? resB.step : null
+      itemsB.value = resB && Array.isArray(resB.items) ? resB.items : []
+    }
+
+    function hydrateSamplesFromCache(snap) {
+      if (typeof props.store.getCachedSamples !== "function") return false
+      const cachedA = props.store.getCachedSamples(
+        snap.source,
+        snap.project,
+        snap.runAId,
+        snap.mediaKey,
+        snap.requestedStep,
+      )
+      if (!cachedA || !cachedA.data) return false
+      const resolvedStep = applyPrimaryResponse(cachedA.data)
+      if (snap.runBId) {
+        const cachedB = props.store.getCachedSamples(
+          snap.source,
+          snap.project,
+          snap.runBId,
+          snap.mediaKey,
+          snap.requestedStep !== null && snap.requestedStep !== undefined ? snap.requestedStep : resolvedStep,
+        )
+        if (cachedB && cachedB.data) {
+          applySecondaryResponse(cachedB.data)
         } else {
           stepB.value = null
           itemsB.value = []
         }
-      } catch (_err) {
+      } else {
+        stepB.value = null
+        itemsB.value = []
+      }
+      return true
+    }
+
+    async function loadSamples(requestedStep) {
+      const normalizedCompareId = runBId.value && runBId.value !== runAId.value ? runBId.value : ""
+      if (!selectedKey.value || !runAId.value || !props.project) {
+        abortActiveFetch()
+        resetDisplayedSamples()
+        loading.value = false
+        return
+      }
+
+      abortActiveFetch()
+      const controller = new AbortController()
+      activeController = controller
+      const snap = Object.freeze({
+        gen: samplesGen,
+        epoch: props.store.state.scopeEpoch,
+        source: props.source,
+        project: props.project,
+        mediaKey: selectedKey.value,
+        runAId: runAId.value,
+        runBId: normalizedCompareId,
+        requestedStep,
+      })
+
+      function isSnapshotValid() {
+        if (unmounted || controller.signal.aborted || snap.gen !== samplesGen) return false
+        if (props.store.state.scopeEpoch !== snap.epoch) return false
+        const currentCompareId = runBId.value && runBId.value !== runAId.value ? runBId.value : ""
+        return (
+          props.source === snap.source &&
+          props.project === snap.project &&
+          selectedKey.value === snap.mediaKey &&
+          runAId.value === snap.runAId &&
+          currentCompareId === snap.runBId
+        )
+      }
+
+      errorMessage.value = ""
+      const hadCache = hydrateSamplesFromCache(snap)
+      if (!hadCache) {
         itemsA.value = []
         itemsB.value = []
+        stepB.value = null
+      }
+      loading.value = true
+
+      let resolvedStep = null
+      try {
+        const knownStep = snap.requestedStep !== null && snap.requestedStep !== undefined
+        if (knownStep && snap.runBId) {
+          const [resA, resB] = await Promise.all([
+            props.store.fetchSamples(
+              snap.source,
+              snap.project,
+              snap.runAId,
+              snap.mediaKey,
+              snap.requestedStep,
+              controller.signal,
+            ),
+            props.store.fetchSamples(
+              snap.source,
+              snap.project,
+              snap.runBId,
+              snap.mediaKey,
+              snap.requestedStep,
+              controller.signal,
+            ),
+          ])
+          if (!isSnapshotValid()) return
+          applyPrimaryResponse(resA)
+          applySecondaryResponse(resB)
+        } else {
+          const resA = await props.store.fetchSamples(
+            snap.source,
+            snap.project,
+            snap.runAId,
+            snap.mediaKey,
+            snap.requestedStep,
+            controller.signal,
+          )
+          if (!isSnapshotValid()) return
+          resolvedStep = applyPrimaryResponse(resA)
+
+          if (snap.runBId) {
+            // Clear stale Run B items immediately before fetching new B for resolvedStep.
+            stepB.value = null
+            itemsB.value = []
+            const resB = await props.store.fetchSamples(
+              snap.source,
+              snap.project,
+              snap.runBId,
+              snap.mediaKey,
+              resolvedStep,
+              controller.signal,
+            )
+            if (!isSnapshotValid()) return
+            applySecondaryResponse(resB)
+          } else {
+            stepB.value = null
+            itemsB.value = []
+          }
+        }
+      } catch (err) {
+        if (isAbortError(err) || !isSnapshotValid()) return
+        itemsA.value = []
+        itemsB.value = []
+        stepB.value = null
+        errorMessage.value = extractApiError(err, props.tr("samples.loadFailed", {}))
       } finally {
-        loading.value = false
+        if (activeController === controller) {
+          activeController = null
+        }
+        if (snap.gen === samplesGen) {
+          loading.value = false
+        }
       }
     }
 
@@ -141,30 +290,74 @@ export const SampleGallery = defineComponent({
     }
 
     onMounted(() => {
-      ensureSelections()
-      void loadSamples(null)
       if (typeof window !== "undefined") {
         window.addEventListener("keydown", onWindowKeydown)
       }
     })
 
     onBeforeUnmount(() => {
+      unmounted = true
+      abortActiveFetch()
       if (typeof window !== "undefined") {
         window.removeEventListener("keydown", onWindowKeydown)
       }
     })
 
     watch(
-      [() => props.availableMediaKeys, () => props.runs, () => props.project, () => props.source],
-      () => {
-        ensureSelections()
-        void loadSamples(null)
+      () => props.store.state.scopeEpoch,
+      (nextEpoch, prevEpoch) => {
+        if (nextEpoch === prevEpoch) return
+        abortActiveFetch()
+        resetDisplayedSamples()
+        lastLoadedSelectionSig = ""
+        loading.value = false
       },
     )
 
-    watch([selectedKey, runAId, runBId], () => {
-      void loadSamples(null)
-    })
+    watch(
+      () => [
+        props.source,
+        props.project,
+        props.availableMediaKeys,
+        props.runs,
+        selectedKey.value,
+        runAId.value,
+        runBId.value,
+      ],
+      (nextTuple, prevTuple) => {
+        const prevSource = prevTuple ? prevTuple[0] : nextTuple[0]
+        const prevProject = prevTuple ? prevTuple[1] : nextTuple[1]
+        if (prevTuple && (prevSource !== nextTuple[0] || prevProject !== nextTuple[1])) {
+          abortActiveFetch()
+          resetDisplayedSamples()
+          lastLoadedSelectionSig = ""
+        }
+        ensureSelections()
+        const compareId = runBId.value && runBId.value !== runAId.value ? runBId.value : ""
+        if (!selectedKey.value || !runAId.value || !props.project) {
+          lastLoadedSelectionSig = ""
+          abortActiveFetch()
+          resetDisplayedSamples()
+          loading.value = false
+          return
+        }
+        const sig = `${props.source}|${props.project}|${selectedKey.value}|${runAId.value}|${compareId}`
+        if (sig === lastLoadedSelectionSig) return
+        const preserveStep =
+          prevTuple &&
+          prevSource === props.source &&
+          prevProject === props.project &&
+          prevTuple[4] === selectedKey.value &&
+          prevTuple[5] === runAId.value &&
+          currentStep.value !== null &&
+          currentStep.value !== undefined
+            ? currentStep.value
+            : null
+        lastLoadedSelectionSig = sig
+        void loadSamples(preserveStep)
+      },
+      { immediate: true },
+    )
 
     function renderArtifactCard(item, idx, runTag) {
       const mediaUrl = resolveSampleMediaUrl(apiBase.value, item.url || "")
@@ -341,8 +534,12 @@ export const SampleGallery = defineComponent({
             ])
           : null,
 
-        loading.value
-          ? h("div", { class: "ksl-empty-panel" }, props.tr("samples.loading", {}))
+        errorMessage.value
+          ? h("div", { class: "ksl-error-banner", role: "alert", "data-testid": "ksl-samples-error" }, errorMessage.value)
+          : null,
+
+        loading.value && itemsA.value.length === 0
+          ? h("div", { class: "ksl-empty-panel", "data-testid": "ksl-samples-loading" }, props.tr("samples.loading", {}))
           : comparing
             ? h("div", { class: "ksl-sample-compare-grid" }, [
                 h("section", { class: "ksl-sample-pane" }, [

@@ -8,25 +8,39 @@
  * - Right workspace: 4 analysis tabs (Curves, Samples, Config Diff, Diagnostics & Logs)
  */
 
-import { computed, defineComponent, h, onMounted, ref, watch } from "vue"
+import { computed, defineAsyncComponent, defineComponent, h, onBeforeUnmount, onMounted, ref, watch } from "vue"
 import { notify, openTab, useExtension, useLocale, useOwner } from "@kohakuterrarium/ui-sdk"
 
 import { translateSwanLabText } from "./i18n.js"
-import { MetricChart } from "./MetricChart.js"
-import { SampleGallery } from "./SampleGallery.js"
 import {
   buildConfigDiffRows,
   buildDiagnosticBrief,
   buildSummaryMetricRows,
   clampNumber,
+  extractApiError,
   flattenDiagnostics,
+  formatRefreshTime,
   formatRunState,
+  isAbortError,
+  makeCompositeProjectKey,
   MAX_COMPARE_RUNS,
+  parseCompositeProjectKey,
+  resolveCompositeProjectKey,
   resolveProjectKey,
+  resolveProjectSource,
   resolveRunBadgeTone,
   RUN_PALETTE,
   selectDefaultMetricKeys,
 } from "./utils.js"
+
+const LOG_LIVE_POLL_INTERVAL_MS = 4000
+
+const MetricChart = defineAsyncComponent(() =>
+  import("./MetricChart.js").then((mod) => mod.MetricChart),
+)
+const SampleGallery = defineAsyncComponent(() =>
+  import("./SampleGallery.js").then((mod) => mod.SampleGallery),
+)
 
 function iconRefresh() {
   return h(
@@ -100,7 +114,8 @@ export function createStudioView(store) {
     name: "SwanLabStudioView",
     setup() {
       const kt = useExtension()
-      const owner = useOwner()
+      const owner = useOwner("package:kohaku-swanlab")
+      const unregisterOwner = store.registerOwner(owner)
       let locale = ref("en")
       try {
         locale = useLocale()
@@ -109,32 +124,107 @@ export function createStudioView(store) {
       }
       const tr = (key, params) => translateSwanLabText(locale.value, key, params)
 
-      const sourceFilter = ref("auto")
-      const activeProject = ref("")
-      const activeProjectSource = ref("local")
-      const runSearch = ref("")
-      const activeTab = ref("curves")
-      const selectedMetricKeys = ref([])
-      const smoothing = ref(0.6)
-      const logY = ref(false)
-      const diffOnly = ref(true)
-      const configSearch = ref("")
+      const persisted = store.studio
+      const sourceFilter = ref(persisted.sourceFilter || "auto")
+      const activeProject = ref(persisted.activeProject || "")
+      const activeProjectSource = ref(persisted.activeProjectSource === "cloud" ? "cloud" : "local")
+      const runSearch = ref(persisted.runSearch || "")
+      const activeTab = ref(persisted.activeTab || "curves")
+      const selectedMetricKeys = ref(
+        Array.isArray(persisted.selectedMetricKeys) ? persisted.selectedMetricKeys.slice() : [],
+      )
+      const smoothing = ref(Number.isFinite(Number(persisted.smoothing)) ? Number(persisted.smoothing) : 0.6)
+      const logY = ref(Boolean(persisted.logY))
+      const diffOnly = ref(persisted.diffOnly !== false)
+      const configSearch = ref(persisted.configSearch || "")
       const copiedBrief = ref(false)
 
-      const logRunId = ref("")
-      const logLevel = ref("ALL")
-      const logLines = ref([])
-      const logTotal = ref(0)
+      const logRunId = ref(persisted.logRunId || "")
+      const logLevel = ref(persisted.logLevel === "ERROR" ? "ERROR" : "ALL")
+      const logLines = ref(Array.isArray(persisted.logLines) ? persisted.logLines.slice() : [])
+      const logTotal = ref(Number(persisted.logTotal) || 0)
+      const logState = ref(persisted.logState || "empty")
+      const logsError = ref(persisted.logsError || "")
+      const logsLastRefreshedAt = ref(Number(persisted.logsLastRefreshedAt) || 0)
       const loadingLogs = ref(false)
 
-      watch(
-        () => owner.state.value,
-        (next) => {
-          store.attachOwner(owner)
-          if (next) store.applyOwnerState(next)
-        },
-        { immediate: true },
+      let projectsGen = 0
+      let runsGen = 0
+      let compareGen = 0
+      let logsGen = 0
+      let projectsController = null
+      let runsController = null
+      let compareController = null
+      let logsController = null
+      let inFlightLogSig = ""
+      let logPollTimer = null
+      let visibilityBound = false
+      let viewUnmounted = false
+
+      const activeCompositeProject = computed(() =>
+        makeCompositeProjectKey(activeProjectSource.value, activeProject.value),
       )
+
+      function syncStudioPersistence() {
+        persisted.sourceFilter = sourceFilter.value
+        persisted.activeProject = activeProject.value
+        persisted.activeProjectSource = activeProjectSource.value
+        persisted.runSearch = runSearch.value
+        persisted.activeTab = activeTab.value
+        persisted.selectedMetricKeys = selectedMetricKeys.value.slice()
+        persisted.smoothing = smoothing.value
+        persisted.logY = logY.value
+        persisted.diffOnly = diffOnly.value
+        persisted.configSearch = configSearch.value
+        persisted.logRunId = logRunId.value
+        persisted.logLevel = logLevel.value
+        persisted.logLines = logLines.value.slice()
+        persisted.logTotal = logTotal.value
+        persisted.logState = logState.value
+        persisted.logsError = logsError.value
+        persisted.logsLastRefreshedAt = logsLastRefreshedAt.value
+        persisted.initialized = true
+      }
+
+      if (activeProject.value && store.state.runs.length === 0) {
+        const warmRuns = store.getCachedRuns(activeProjectSource.value, activeProject.value)
+        if (warmRuns && Array.isArray(warmRuns.runs)) {
+          store.state.runs = warmRuns.runs.slice()
+          const validSelected = warmRuns.selectedRunIds.filter((id) =>
+            warmRuns.runs.some((r) => r.run_id === id),
+          )
+          store.state.selectedRunIds = validSelected
+          if (!logRunId.value || !validSelected.includes(logRunId.value)) {
+            logRunId.value =
+              warmRuns.logRunId && validSelected.includes(warmRuns.logRunId)
+                ? warmRuns.logRunId
+                : validSelected[0] || ""
+          }
+          const warmCompare = store.getCachedCompare(
+            activeProjectSource.value,
+            activeProject.value,
+            validSelected,
+            undefined,
+          )
+          if (warmCompare && warmCompare.data) {
+            store.state.compareData = warmCompare.data
+          }
+          if (logRunId.value && logLines.value.length === 0) {
+            const warmLogs = store.getCachedLogs(
+              activeProjectSource.value,
+              activeProject.value,
+              logRunId.value,
+              logLevel.value,
+            )
+            if (warmLogs) {
+              logLines.value = warmLogs.lines.slice()
+              logTotal.value = warmLogs.totalLines
+              logState.value = warmLogs.logState
+              logsLastRefreshedAt.value = warmLogs.updatedAt
+            }
+          }
+        }
+      }
 
       const filteredRuns = computed(() => {
         const q = runSearch.value.trim().toLowerCase()
@@ -157,29 +247,45 @@ export function createStudioView(store) {
         return map
       })
 
+      const currentCompareData = computed(() => {
+        const cd = store.state.compareData
+        const meta = store.state.compareMeta
+        if (!cd || !meta) return null
+        const curRunSig = store.state.selectedRunIds.slice().sort().join(",")
+        if (
+          meta.epoch !== store.state.scopeEpoch ||
+          meta.source !== activeProjectSource.value ||
+          meta.project !== activeProject.value ||
+          meta.runIdsSignature !== curRunSig
+        ) {
+          return null
+        }
+        return cd
+      })
+
       const comparedRuns = computed(() => {
-        if (store.state.compareData && Array.isArray(store.state.compareData.runs)) {
-          return store.state.compareData.runs
+        if (currentCompareData.value && Array.isArray(currentCompareData.value.runs)) {
+          return currentCompareData.value.runs
         }
         return store.state.runs.filter((r) => selectedRunIdSet.value.has(r.run_id))
       })
 
       const availableScalarKeys = computed(() =>
-        store.state.compareData && Array.isArray(store.state.compareData.available_scalar_keys)
-          ? store.state.compareData.available_scalar_keys
+        currentCompareData.value && Array.isArray(currentCompareData.value.available_scalar_keys)
+          ? currentCompareData.value.available_scalar_keys
           : [],
       )
 
       const availableMediaKeys = computed(() =>
-        store.state.compareData && Array.isArray(store.state.compareData.available_media_keys)
-          ? store.state.compareData.available_media_keys
+        currentCompareData.value && Array.isArray(currentCompareData.value.available_media_keys)
+          ? currentCompareData.value.available_media_keys
           : [],
       )
 
       const configDiffRows = computed(() =>
         buildConfigDiffRows(
           comparedRuns.value,
-          store.state.compareData ? store.state.compareData.config_diff : null,
+          currentCompareData.value ? currentCompareData.value.config_diff : null,
           diffOnly.value,
           configSearch.value,
         ),
@@ -189,7 +295,7 @@ export function createStudioView(store) {
         buildSummaryMetricRows(
           comparedRuns.value,
           availableScalarKeys.value,
-          store.state.compareData ? store.state.compareData.curves : null,
+          currentCompareData.value ? currentCompareData.value.curves : null,
           store.state.runs,
           configSearch.value,
         ),
@@ -197,83 +303,435 @@ export function createStudioView(store) {
 
       const diagnosticsList = computed(() =>
         flattenDiagnostics(
-          store.state.compareData ? store.state.compareData.diagnostics : null,
+          currentCompareData.value ? currentCompareData.value.diagnostics : null,
           comparedRuns.value,
         ),
       )
 
-      function findProjectRecord(projectKey) {
+      const selectedLogRun = computed(() => {
+        if (!logRunId.value) return null
+        return (
+          comparedRuns.value.find((r) => r.run_id === logRunId.value) ||
+          store.state.runs.find((r) => r.run_id === logRunId.value) ||
+          null
+        )
+      })
+
+      const isLogRunRunning = computed(() => {
+        const runId = logRunId.value
+        if (!runId) return false
+        const overviewRuns =
+          store.state.overview && Array.isArray(store.state.overview.recent_runs)
+            ? store.state.overview.recent_runs
+            : []
+        const ovMatch = overviewRuns.find((r) => {
+          if (!r || r.run_id !== runId) return false
+          if (r.source && resolveProjectSource(r) !== activeProjectSource.value) return false
+          if (r.project && r.project !== activeProject.value) return false
+          return true
+        })
+        if (ovMatch && typeof ovMatch.state === "string" && ovMatch.state.trim()) {
+          if (ovMatch.state.trim().toLowerCase() !== "running") {
+            return false
+          }
+        }
+        const run = selectedLogRun.value
+        if (run && typeof run.state === "string" && run.state.trim()) {
+          return run.state.trim().toLowerCase() === "running"
+        }
+        return Boolean(ovMatch && typeof ovMatch.state === "string" && ovMatch.state.trim().toLowerCase() === "running")
+      })
+
+      function isPageVisible() {
+        if (typeof document === "undefined") return true
+        return document.hidden !== true && document.visibilityState !== "hidden"
+      }
+
+      function clearLogTailTimer() {
+        if (logPollTimer !== null) {
+          clearTimeout(logPollTimer)
+          logPollTimer = null
+        }
+      }
+
+      function shouldLivePollLogs() {
+        return (
+          !viewUnmounted &&
+          activeTab.value === "diagnostics" &&
+          Boolean(activeProject.value) &&
+          Boolean(logRunId.value) &&
+          isLogRunRunning.value &&
+          isPageVisible()
+        )
+      }
+
+      function scheduleLogTailPoll() {
+        clearLogTailTimer()
+        if (!shouldLivePollLogs()) return
+        logPollTimer = setTimeout(() => {
+          logPollTimer = null
+          if (!shouldLivePollLogs()) return
+          if (loadingLogs.value) {
+            scheduleLogTailPoll()
+            return
+          }
+          void loadLogs(true, false)
+        }, LOG_LIVE_POLL_INTERVAL_MS)
+      }
+
+      function abortChannel(channel) {
+        if (channel === "projects" || channel === "all") {
+          projectsGen += 1
+          if (projectsController) {
+            projectsController.abort()
+            projectsController = null
+          }
+        }
+        if (channel === "runs" || channel === "all") {
+          runsGen += 1
+          if (runsController) {
+            runsController.abort()
+            runsController = null
+          }
+        }
+        if (channel === "compare" || channel === "all") {
+          compareGen += 1
+          if (compareController) {
+            compareController.abort()
+            compareController = null
+          }
+        }
+        if (channel === "logs" || channel === "all") {
+          logsGen += 1
+          if (logsController) {
+            logsController.abort()
+            logsController = null
+          }
+          inFlightLogSig = ""
+          loadingLogs.value = false
+        }
+        if (channel === "all") {
+          clearLogTailTimer()
+        }
+      }
+
+      function setActiveLogRunId(nextRunId) {
+        const cleanNext = typeof nextRunId === "string" ? nextRunId : ""
+        if (cleanNext === logRunId.value) return false
+        abortChannel("logs")
+        clearLogTailTimer()
+        logRunId.value = cleanNext
+        logLines.value = []
+        logTotal.value = 0
+        logState.value = "empty"
+        logsError.value = ""
+        logsLastRefreshedAt.value = 0
+        if (cleanNext && activeProject.value) {
+          const cachedLogs = store.getCachedLogs(
+            activeProjectSource.value,
+            activeProject.value,
+            cleanNext,
+            logLevel.value,
+          )
+          if (cachedLogs) {
+            logLines.value = cachedLogs.lines.slice()
+            logTotal.value = cachedLogs.totalLines
+            logState.value = cachedLogs.logState
+            logsLastRefreshedAt.value = cachedLogs.updatedAt
+          }
+        }
+        syncStudioPersistence()
+        return true
+      }
+
+      function clearCrossProjectState() {
+        abortChannel("runs")
+        abortChannel("compare")
+        abortChannel("logs")
+        clearLogTailTimer()
+        store.invalidateRunWorkCache()
+        store.state.runs = []
+        store.state.selectedRunIds = []
+        store.applyCompareSnapshot(activeProjectSource.value, activeProject.value, [], null)
+        store.state.error = ""
+        selectedMetricKeys.value = []
+        logRunId.value = ""
+        logLines.value = []
+        logTotal.value = 0
+        logState.value = "empty"
+        logsError.value = ""
+        logsLastRefreshedAt.value = 0
+      }
+
+      function findProjectRecord(compositeOrRawKey) {
+        const parsed = parseCompositeProjectKey(compositeOrRawKey)
+        if (!parsed.projectKey) return null
+        if (parsed.source) {
+          return (
+            store.state.projects.find(
+              (p) =>
+                resolveProjectSource(p) === parsed.source &&
+                (resolveProjectKey(p) === parsed.projectKey ||
+                  p.id === parsed.projectKey ||
+                  p.path === parsed.projectKey ||
+                  p.name === parsed.projectKey),
+            ) || null
+          )
+        }
         return (
           store.state.projects.find(
             (p) =>
-              resolveProjectKey(p) === projectKey ||
-              p.id === projectKey ||
-              p.path === projectKey ||
-              p.name === projectKey,
+              resolveProjectKey(p) === parsed.projectKey ||
+              p.id === parsed.projectKey ||
+              p.path === parsed.projectKey ||
+              p.name === parsed.projectKey,
           ) || null
         )
       }
 
-      async function loadProjectsAndRuns() {
+      function pickPreferredProject(list, filterMode, currentSource, currentProject, savedProject) {
+        if (!Array.isArray(list) || list.length === 0) return null
+        if (currentProject) {
+          const exactMatch = list.find(
+            (p) => resolveProjectSource(p) === currentSource && resolveProjectKey(p) === currentProject,
+          )
+          if (exactMatch) return exactMatch
+        }
+        if (savedProject) {
+          const preferredSource =
+            filterMode === "cloud"
+              ? "cloud"
+              : filterMode === "local"
+                ? "local"
+                : store.state.settings.active_source === "cloud"
+                  ? "cloud"
+                  : "local"
+          const savedSameSource = list.find(
+            (p) =>
+              resolveProjectSource(p) === preferredSource &&
+              (resolveProjectKey(p) === savedProject || p.name === savedProject),
+          )
+          if (savedSameSource) return savedSameSource
+          const savedAny = list.find(
+            (p) => resolveProjectKey(p) === savedProject || p.name === savedProject,
+          )
+          if (savedAny) return savedAny
+        }
+        return list[0]
+      }
+
+      function hydrateCachedProjectSlice(source, project) {
+        const cachedRuns = store.getCachedRuns(source, project)
+        if (!cachedRuns || !Array.isArray(cachedRuns.runs)) return false
+        store.state.runs = cachedRuns.runs.slice()
+        const validIds = Array.isArray(cachedRuns.selectedRunIds)
+          ? cachedRuns.selectedRunIds.filter((id) => cachedRuns.runs.some((r) => r.run_id === id))
+          : []
+        const chosenIds =
+          validIds.length > 0 ? validIds : cachedRuns.runs.slice(0, 4).map((r) => r.run_id)
+        store.state.selectedRunIds = chosenIds
+        const nextLogId =
+          cachedRuns.logRunId && chosenIds.includes(cachedRuns.logRunId)
+            ? cachedRuns.logRunId
+            : chosenIds[0] || ""
+        logRunId.value = nextLogId
+        const cachedCompare = store.getCachedCompare(source, project, chosenIds, undefined)
+        if (cachedCompare && cachedCompare.data) {
+          store.applyCompareSnapshot(source, project, chosenIds, cachedCompare.data)
+          const avail = Array.isArray(cachedCompare.data.available_scalar_keys)
+            ? cachedCompare.data.available_scalar_keys
+            : []
+          if (avail.length > 0) {
+            selectedMetricKeys.value =
+              Array.isArray(cachedCompare.data.selected_keys) &&
+              cachedCompare.data.selected_keys.length > 0
+                ? cachedCompare.data.selected_keys.slice(0, 4)
+                : selectDefaultMetricKeys(avail, 4)
+          }
+        } else {
+          store.applyCompareSnapshot(source, project, [], null)
+        }
+        if (nextLogId) {
+          const cachedLogs = store.getCachedLogs(source, project, nextLogId, logLevel.value)
+          if (cachedLogs) {
+            logLines.value = cachedLogs.lines.slice()
+            logTotal.value = cachedLogs.totalLines
+            logState.value = cachedLogs.logState
+            logsLastRefreshedAt.value = cachedLogs.updatedAt
+          }
+        }
+        return true
+      }
+
+      function switchProjectContext(nextSource, nextProject) {
+        clearCrossProjectState()
+        activeProjectSource.value = nextSource === "cloud" ? "cloud" : "local"
+        activeProject.value = nextProject || ""
+        if (activeProject.value) {
+          hydrateCachedProjectSlice(activeProjectSource.value, activeProject.value)
+        }
+        syncStudioPersistence()
+      }
+
+      async function loadProjectsAndRuns(projectHint) {
+        abortChannel("projects")
+        const myGen = projectsGen
+        const reqEpoch = store.state.scopeEpoch
+        const controller = new AbortController()
+        projectsController = controller
+        const requestedFilter = sourceFilter.value
+        const startSource = activeProjectSource.value
+        const startProject = activeProject.value
+        const initialHint = typeof projectHint === "string" ? projectHint : startProject
         try {
-          const list = await store.fetchProjects(sourceFilter.value)
-          if (list.length === 0) {
-            activeProject.value = ""
-            store.state.runs = []
-            store.state.selectedRunIds = []
-            store.state.compareData = null
+          const list = await store.fetchProjects(requestedFilter, controller.signal)
+          if (
+            viewUnmounted ||
+            controller.signal.aborted ||
+            myGen !== projectsGen ||
+            reqEpoch !== store.state.scopeEpoch
+          ) {
             return
           }
-          const existing = list.find((p) => resolveProjectKey(p) === activeProject.value)
-          const savedProject = store.state.settings.active_project
-          const preferred =
-            existing ||
-            list.find(
-              (p) => resolveProjectKey(p) === savedProject || p.name === savedProject,
-            ) ||
-            list[0]
-          activeProject.value = resolveProjectKey(preferred)
-          activeProjectSource.value = preferred.source === "cloud" ? "cloud" : "local"
+          const compatibleList =
+            requestedFilter === "auto"
+              ? list
+              : list.filter((p) => resolveProjectSource(p) === requestedFilter)
+          if (compatibleList.length === 0) {
+            activeProject.value = ""
+            activeProjectSource.value = requestedFilter === "cloud" ? "cloud" : "local"
+            clearCrossProjectState()
+            syncStudioPersistence()
+            return
+          }
+          const currentSource = activeProjectSource.value
+          const currentProject = activeProject.value
+          const userSwitchedProject = Boolean(
+            currentProject && (currentProject !== startProject || currentSource !== startSource),
+          )
+          const effectiveHint = userSwitchedProject ? currentProject : initialHint
+          const hintSource = userSwitchedProject
+            ? currentSource
+            : requestedFilter === "cloud"
+              ? "cloud"
+              : requestedFilter === "local"
+                ? "local"
+                : startSource
+          const preferred = pickPreferredProject(
+            compatibleList,
+            requestedFilter,
+            hintSource,
+            effectiveHint,
+            store.state.settings.active_project,
+          )
+          const nextProject = resolveProjectKey(preferred)
+          const nextSource = resolveProjectSource(preferred)
+          if (nextSource !== currentSource || nextProject !== currentProject) {
+            switchProjectContext(nextSource, nextProject)
+          } else {
+            activeProjectSource.value = nextSource
+            activeProject.value = nextProject
+            syncStudioPersistence()
+          }
           await loadRunsForProject()
         } catch (_err) {
-          // Error stored on store.state.error.
+          // Non-abort errors recorded in store.state.error.
+        } finally {
+          if (projectsController === controller) {
+            projectsController = null
+          }
         }
       }
 
       async function loadRunsForProject() {
-        if (!activeProject.value) return
+        const snapSource = activeProjectSource.value
+        const snapProject = activeProject.value
+        if (!snapProject) return
+        abortChannel("runs")
+        const myGen = runsGen
+        const reqEpoch = store.state.scopeEpoch
+        const controller = new AbortController()
+        runsController = controller
         try {
-          const runs = await store.fetchRuns(activeProjectSource.value, activeProject.value, 50)
+          const runs = await store.fetchRuns(snapSource, snapProject, 50, controller.signal)
+          if (
+            viewUnmounted ||
+            controller.signal.aborted ||
+            myGen !== runsGen ||
+            reqEpoch !== store.state.scopeEpoch ||
+            activeProjectSource.value !== snapSource ||
+            activeProject.value !== snapProject
+          ) {
+            return
+          }
           const validIds = store.state.selectedRunIds.filter((id) =>
             runs.some((r) => r.run_id === id),
           )
-          if (validIds.length > 0) {
-            store.state.selectedRunIds = validIds
+          const nextSelected =
+            validIds.length > 0 ? validIds : runs.slice(0, 4).map((r) => r.run_id)
+          store.state.selectedRunIds = nextSelected
+          const validMetricKeys = selectedMetricKeys.value.slice()
+          selectedMetricKeys.value = validMetricKeys
+
+          const nextLogRunId = nextSelected.includes(logRunId.value)
+            ? logRunId.value
+            : nextSelected[0] || ""
+          setActiveLogRunId(nextLogRunId)
+          store.setCachedRuns(snapSource, snapProject, runs, nextSelected, nextLogRunId)
+          syncStudioPersistence()
+
+          const tasks = [runCompare(undefined)]
+          if (activeTab.value === "diagnostics" && nextLogRunId) {
+            tasks.push(loadLogs(false, false))
           } else {
-            store.state.selectedRunIds = runs.slice(0, 4).map((r) => r.run_id)
+            clearLogTailTimer()
           }
-          selectedMetricKeys.value = []
-          await runCompare(undefined)
+          await Promise.all(tasks)
         } catch (_err) {
-          // Error stored on store.state.error.
+          // Non-abort errors recorded in store.state.error.
+        } finally {
+          if (runsController === controller) {
+            runsController = null
+          }
         }
       }
 
       async function runCompare(requestedKeys) {
-        if (!activeProject.value || store.state.selectedRunIds.length === 0) {
-          store.state.compareData = null
+        const snapSource = activeProjectSource.value
+        const snapProject = activeProject.value
+        const snapRunIds = store.state.selectedRunIds.slice()
+        if (!snapProject || snapRunIds.length === 0) {
+          abortChannel("compare")
+          store.applyCompareSnapshot(snapSource, snapProject, [], null)
           selectedMetricKeys.value = []
+          syncStudioPersistence()
           return
         }
+        abortChannel("compare")
+        const myGen = compareGen
+        const reqEpoch = store.state.scopeEpoch
+        const controller = new AbortController()
+        compareController = controller
         try {
           const data = await store.fetchCompare(
-            activeProjectSource.value,
-            activeProject.value,
-            store.state.selectedRunIds,
+            snapSource,
+            snapProject,
+            snapRunIds,
             requestedKeys,
             400,
             "step",
+            controller.signal,
           )
+          if (
+            viewUnmounted ||
+            controller.signal.aborted ||
+            myGen !== compareGen ||
+            reqEpoch !== store.state.scopeEpoch ||
+            activeProjectSource.value !== snapSource ||
+            activeProject.value !== snapProject
+          ) {
+            return
+          }
           if (data) {
             const avail = Array.isArray(data.available_scalar_keys) ? data.available_scalar_keys : []
             const validSel = selectedMetricKeys.value.filter((k) => avail.includes(k))
@@ -285,42 +743,169 @@ export function createStudioView(store) {
               selectedMetricKeys.value = selectDefaultMetricKeys(avail, 4)
             }
           }
-          if (
-            store.state.selectedRunIds.length > 0 &&
-            !store.state.selectedRunIds.includes(logRunId.value)
-          ) {
-            logRunId.value = store.state.selectedRunIds[0]
-          }
-          if (activeTab.value === "diagnostics") {
-            await loadLogs()
-          }
+          syncStudioPersistence()
         } catch (_err) {
-          // Error stored on store.state.error.
+          // Non-abort errors recorded in store.state.error.
+        } finally {
+          if (compareController === controller) {
+            compareController = null
+          }
         }
       }
 
-      async function loadLogs() {
-        if (!activeProject.value || !logRunId.value) {
+      async function loadLogs(isBackgroundTail, force) {
+        if (viewUnmounted) return
+        const snapSource = activeProjectSource.value
+        const snapProject = activeProject.value
+        const snapRunId = logRunId.value
+        const snapLevel = logLevel.value
+        if (!snapProject || !snapRunId) {
+          abortChannel("logs")
           logLines.value = []
           logTotal.value = 0
+          logState.value = "empty"
+          logsError.value = ""
+          syncStudioPersistence()
+          scheduleLogTailPoll()
           return
         }
+        const sig = `${snapSource}:${snapProject}|${snapRunId}|${snapLevel}`
+        if (!force && loadingLogs.value && inFlightLogSig === sig) {
+          return
+        }
+        const cached = store.getCachedLogs(snapSource, snapProject, snapRunId, snapLevel)
+        if (!isBackgroundTail && cached && logLines.value.length === 0) {
+          logLines.value = cached.lines.slice()
+          logTotal.value = cached.totalLines
+          logState.value = cached.logState
+          logsLastRefreshedAt.value = cached.updatedAt
+        }
+
+        abortChannel("logs")
+        clearLogTailTimer()
+        const myGen = logsGen
+        const reqEpoch = store.state.scopeEpoch
+        const controller = new AbortController()
+        logsController = controller
+        inFlightLogSig = sig
+        logsError.value = ""
         loadingLogs.value = true
+
         try {
           const res = await store.fetchLogs(
+            snapSource,
+            snapProject,
+            snapRunId,
+            snapLevel,
+            120,
+            controller.signal,
+          )
+          if (
+            viewUnmounted ||
+            controller.signal.aborted ||
+            myGen !== logsGen ||
+            reqEpoch !== store.state.scopeEpoch ||
+            activeProjectSource.value !== snapSource ||
+            activeProject.value !== snapProject ||
+            logRunId.value !== snapRunId ||
+            logLevel.value !== snapLevel
+          ) {
+            return
+          }
+          const lines = res && Array.isArray(res.lines) ? res.lines : []
+          const total =
+            res && Number.isFinite(Number(res.total_lines)) ? Number(res.total_lines) : lines.length
+          const nextState =
+            res && typeof res.logState === "string" && res.logState
+              ? res.logState
+              : lines.length > 0
+                ? "ready"
+                : "empty"
+          logLines.value = lines
+          logTotal.value = total
+          logState.value = nextState
+          logsLastRefreshedAt.value = Date.now()
+          logsError.value = ""
+          syncStudioPersistence()
+        } catch (err) {
+          if (
+            viewUnmounted ||
+            isAbortError(err) ||
+            myGen !== logsGen ||
+            reqEpoch !== store.state.scopeEpoch ||
+            controller.signal.aborted ||
+            activeProjectSource.value !== snapSource ||
+            activeProject.value !== snapProject ||
+            logRunId.value !== snapRunId ||
+            logLevel.value !== snapLevel
+          ) {
+            return
+          }
+          if (!cached || !isBackgroundTail) {
+            logLines.value = []
+            logTotal.value = 0
+            logState.value = "empty"
+          }
+          logsError.value = extractApiError(err, tr("diag.logsLoadFailed", {}))
+          syncStudioPersistence()
+        } finally {
+          if (logsController === controller) {
+            logsController = null
+            inFlightLogSig = ""
+          }
+          if (myGen === logsGen) {
+            loadingLogs.value = false
+          }
+          if (!viewUnmounted) {
+            scheduleLogTailPoll()
+          }
+        }
+      }
+
+      function applyRunSelectionAndSync(nextIds) {
+        store.state.selectedRunIds = nextIds
+        const nextLogRunId = nextIds.includes(logRunId.value) ? logRunId.value : nextIds[0] || ""
+        const logRunChanged = setActiveLogRunId(nextLogRunId)
+        store.setCachedRuns(
+          activeProjectSource.value,
+          activeProject.value,
+          store.state.runs,
+          nextIds,
+          nextLogRunId,
+        )
+        syncStudioPersistence()
+        if (nextIds.length === 0) {
+          abortChannel("compare")
+          abortChannel("logs")
+          clearLogTailTimer()
+          store.applyCompareSnapshot(activeProjectSource.value, activeProject.value, [], null)
+          selectedMetricKeys.value = []
+          syncStudioPersistence()
+          return
+        }
+        const cachedCompare = store.getCachedCompare(
+          activeProjectSource.value,
+          activeProject.value,
+          nextIds,
+          undefined,
+        )
+        if (cachedCompare && cachedCompare.data) {
+          store.applyCompareSnapshot(
             activeProjectSource.value,
             activeProject.value,
-            logRunId.value,
-            logLevel.value,
-            120,
+            nextIds,
+            cachedCompare.data,
           )
-          logLines.value = res && Array.isArray(res.lines) ? res.lines : []
-          logTotal.value = res && Number.isFinite(Number(res.total_lines)) ? Number(res.total_lines) : logLines.value.length
-        } catch (_err) {
-          logLines.value = []
-          logTotal.value = 0
-        } finally {
-          loadingLogs.value = false
+        } else {
+          store.applyCompareSnapshot(activeProjectSource.value, activeProject.value, [], null)
+        }
+        void runCompare(undefined)
+        if (activeTab.value === "diagnostics") {
+          if (logRunChanged) {
+            void loadLogs(false, false)
+          } else {
+            scheduleLogTailPoll()
+          }
         }
       }
 
@@ -332,18 +917,15 @@ export function createStudioView(store) {
         } else if (current.length < MAX_COMPARE_RUNS) {
           current.push(runId)
         }
-        store.state.selectedRunIds = current
-        void runCompare(undefined)
+        applyRunSelectionAndSync(current)
       }
 
       function selectTopRuns() {
-        store.state.selectedRunIds = filteredRuns.value.slice(0, 4).map((r) => r.run_id)
-        void runCompare(undefined)
+        applyRunSelectionAndSync(filteredRuns.value.slice(0, 4).map((r) => r.run_id))
       }
 
       function clearSelectedRuns() {
-        store.state.selectedRunIds = []
-        store.state.compareData = null
+        applyRunSelectionAndSync([])
       }
 
       function toggleMetricKey(metricKey) {
@@ -355,18 +937,19 @@ export function createStudioView(store) {
           cur.push(metricKey)
         }
         selectedMetricKeys.value = cur
+        syncStudioPersistence()
         if (
           cur.length > 0 &&
-          store.state.compareData &&
-          store.state.compareData.curves &&
-          !Object.prototype.hasOwnProperty.call(store.state.compareData.curves, metricKey)
+          currentCompareData.value &&
+          currentCompareData.value.curves &&
+          !Object.prototype.hasOwnProperty.call(currentCompareData.value.curves, metricKey)
         ) {
           void runCompare(cur)
         }
       }
 
       async function handleCopyBrief() {
-        const text = buildDiagnosticBrief(store.state.compareData, store.state.overview)
+        const text = buildDiagnosticBrief(currentCompareData.value, store.state.overview)
         try {
           if (typeof navigator !== "undefined" && navigator.clipboard && navigator.clipboard.writeText) {
             await navigator.clipboard.writeText(text)
@@ -392,8 +975,8 @@ export function createStudioView(store) {
 
       function seriesForMetric(metricKey) {
         const curves =
-          store.state.compareData && store.state.compareData.curves
-            ? store.state.compareData.curves[metricKey]
+          currentCompareData.value && currentCompareData.value.curves
+            ? currentCompareData.value.curves[metricKey]
             : null
         if (!curves || typeof curves !== "object") return []
         const list = []
@@ -416,21 +999,109 @@ export function createStudioView(store) {
         return list
       }
 
-      watch(activeTab, (tab) => {
-        if (tab === "diagnostics") {
-          void loadLogs()
+      function onVisibilityChange() {
+        if (viewUnmounted) return
+        if (!isPageVisible()) {
+          clearLogTailTimer()
+        } else if (shouldLivePollLogs()) {
+          void loadLogs(true, false)
+        }
+      }
+
+      function switchStudioTab(nextTab) {
+        if (activeTab.value === nextTab) return
+        activeTab.value = nextTab
+        syncStudioPersistence()
+        if (nextTab === "diagnostics") {
+          if (logRunId.value) {
+            void loadLogs(false, false)
+          } else {
+            scheduleLogTailPoll()
+          }
+        } else {
+          abortChannel("logs")
+          clearLogTailTimer()
+        }
+      }
+
+      function handleSourceFilterChange(nextFilter) {
+        if (sourceFilter.value === nextFilter) return
+        const projectHint = activeProject.value
+        sourceFilter.value = nextFilter
+        abortChannel("projects")
+        clearCrossProjectState()
+        store.state.projects = []
+        activeProject.value = ""
+        activeProjectSource.value = nextFilter === "cloud" ? "cloud" : "local"
+        const cachedProjects = store.getCachedProjects(nextFilter)
+        if (cachedProjects && Array.isArray(cachedProjects.projects) && cachedProjects.projects.length > 0) {
+          const matching =
+            nextFilter === "auto"
+              ? cachedProjects.projects
+              : cachedProjects.projects.filter((p) => resolveProjectSource(p) === nextFilter)
+          if (matching.length > 0) {
+            store.state.projects = matching.slice()
+            const target = pickPreferredProject(
+              matching,
+              nextFilter,
+              nextFilter === "cloud" ? "cloud" : "local",
+              projectHint,
+              store.state.settings.active_project,
+            )
+            if (target) {
+              switchProjectContext(resolveProjectSource(target), resolveProjectKey(target))
+            }
+          }
+        }
+        syncStudioPersistence()
+        void loadProjectsAndRuns(projectHint)
+      }
+
+      watch(isLogRunRunning, (running) => {
+        if (!running) {
+          clearLogTailTimer()
+        } else if (shouldLivePollLogs() && !loadingLogs.value && logPollTimer === null) {
+          scheduleLogTailPoll()
         }
       })
 
-      watch([logRunId, logLevel], () => {
-        if (activeTab.value === "diagnostics") {
-          void loadLogs()
-        }
-      })
+      watch(
+        () => store.state.scopeEpoch,
+        (nextEpoch, prevEpoch) => {
+          if (nextEpoch === prevEpoch || viewUnmounted) return
+          abortChannel("all")
+          clearLogTailTimer()
+          activeProject.value = ""
+          activeProjectSource.value = sourceFilter.value === "cloud" ? "cloud" : "local"
+          logRunId.value = ""
+          logLines.value = []
+          logTotal.value = 0
+          logState.value = "empty"
+          logsError.value = ""
+          logsLastRefreshedAt.value = 0
+          selectedMetricKeys.value = []
+          syncStudioPersistence()
+          void loadProjectsAndRuns("")
+        },
+      )
 
       onMounted(() => {
-        store.attachOwner(owner)
-        void loadProjectsAndRuns()
+        if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+          document.addEventListener("visibilitychange", onVisibilityChange)
+          visibilityBound = true
+        }
+        void loadProjectsAndRuns(activeProject.value)
+      })
+
+      onBeforeUnmount(() => {
+        viewUnmounted = true
+        syncStudioPersistence()
+        abortChannel("all")
+        if (visibilityBound && typeof document !== "undefined" && typeof document.removeEventListener === "function") {
+          document.removeEventListener("visibilitychange", onVisibilityChange)
+          visibilityBound = false
+        }
+        unregisterOwner()
       })
 
       function renderCurvesTab() {
@@ -474,6 +1145,7 @@ export function createStudioView(store) {
                   "data-testid": "ksl-ema-slider",
                   onInput: (ev) => {
                     smoothing.value = clampNumber(ev.target.value, 0, 0.99, 0.6)
+                    syncStudioPersistence()
                   },
                 }),
               ]),
@@ -485,6 +1157,7 @@ export function createStudioView(store) {
                   "data-testid": "ksl-logy-toggle",
                   onClick: () => {
                     logY.value = !logY.value
+                    syncStudioPersistence()
                   },
                 },
                 tr("curves.logY", {}),
@@ -521,6 +1194,7 @@ export function createStudioView(store) {
                 "data-testid": "ksl-config-diff-only",
                 onClick: () => {
                   diffOnly.value = !diffOnly.value
+                  syncStudioPersistence()
                 },
               },
               tr("config.diffOnly", {}),
@@ -533,6 +1207,7 @@ export function createStudioView(store) {
               "data-testid": "ksl-config-search",
               onInput: (ev) => {
                 configSearch.value = ev.target.value
+                syncStudioPersistence()
               },
             }),
           ]),
@@ -660,7 +1335,11 @@ export function createStudioView(store) {
                   value: logRunId.value,
                   "data-testid": "ksl-log-run-select",
                   onChange: (ev) => {
-                    logRunId.value = ev.target.value
+                    const nextRunId = ev.target.value
+                    if (!setActiveLogRunId(nextRunId)) return
+                    if (activeTab.value === "diagnostics") {
+                      void loadLogs(false, false)
+                    }
                   },
                 },
                 comparedRuns.value.map((r) =>
@@ -675,7 +1354,15 @@ export function createStudioView(store) {
                     class: ["ksl-seg-btn", logLevel.value === "ALL" ? "ksl-seg-btn--active" : ""],
                     "data-testid": "ksl-log-level-all",
                     onClick: () => {
+                      if (logLevel.value === "ALL") return
                       logLevel.value = "ALL"
+                      logLines.value = []
+                      logTotal.value = 0
+                      logsError.value = ""
+                      syncStudioPersistence()
+                      if (activeTab.value === "diagnostics") {
+                        void loadLogs(false, false)
+                      }
                     },
                   },
                   tr("diag.logsAll", {}),
@@ -687,7 +1374,15 @@ export function createStudioView(store) {
                     class: ["ksl-seg-btn", logLevel.value === "ERROR" ? "ksl-seg-btn--active" : ""],
                     "data-testid": "ksl-log-level-error",
                     onClick: () => {
+                      if (logLevel.value === "ERROR") return
                       logLevel.value = "ERROR"
+                      logLines.value = []
+                      logTotal.value = 0
+                      logsError.value = ""
+                      syncStudioPersistence()
+                      if (activeTab.value === "diagnostics") {
+                        void loadLogs(false, false)
+                      }
                     },
                   },
                   tr("diag.logsError", {}),
@@ -700,13 +1395,29 @@ export function createStudioView(store) {
                   class: "ksl-btn ksl-btn--sm",
                   disabled: loadingLogs.value,
                   "data-testid": "ksl-log-refresh",
-                  onClick: () => void loadLogs(),
+                  onClick: () => void loadLogs(false, true),
                 },
                 tr("diag.logsRefresh", {}),
               ),
+              isLogRunRunning.value
+                ? h("span", { class: "ksl-live-pill", "data-testid": "ksl-logs-live-badge" }, [
+                    h("span", { class: "ksl-live-dot" }),
+                    tr("diag.logsLiveBadge", {}),
+                  ])
+                : null,
+              logsLastRefreshedAt.value > 0
+                ? h(
+                    "span",
+                    { class: "ksl-muted-text", "data-testid": "ksl-logs-updated-at" },
+                    tr("diag.logsUpdatedAt", { time: formatRefreshTime(logsLastRefreshedAt.value) }),
+                  )
+                : null,
               h("span", { class: "ksl-muted-text" }, tr("diag.logsLinesCount", { count: logTotal.value })),
             ]),
           ]),
+          logsError.value
+            ? h("div", { class: "ksl-error-banner", role: "alert", "data-testid": "ksl-logs-error" }, logsError.value)
+            : null,
           logLines.value.length === 0
             ? h("div", { class: "ksl-empty-panel", "data-testid": "ksl-logs-empty" }, tr("diag.logsEmpty", {}))
             : h(
@@ -741,10 +1452,7 @@ export function createStudioView(store) {
                     type: "button",
                     class: ["ksl-seg-btn", sourceFilter.value === "auto" ? "ksl-seg-btn--active" : ""],
                     "data-testid": "ksl-source-all",
-                    onClick: () => {
-                      sourceFilter.value = "auto"
-                      void loadProjectsAndRuns()
-                    },
+                    onClick: () => handleSourceFilterChange("auto"),
                   },
                   tr("studio.sourceAll", {}),
                 ),
@@ -754,10 +1462,7 @@ export function createStudioView(store) {
                     type: "button",
                     class: ["ksl-seg-btn", sourceFilter.value === "local" ? "ksl-seg-btn--active" : ""],
                     "data-testid": "ksl-source-local",
-                    onClick: () => {
-                      sourceFilter.value = "local"
-                      void loadProjectsAndRuns()
-                    },
+                    onClick: () => handleSourceFilterChange("local"),
                   },
                   tr("studio.sourceLocal", {}),
                 ),
@@ -767,10 +1472,7 @@ export function createStudioView(store) {
                     type: "button",
                     class: ["ksl-seg-btn", sourceFilter.value === "cloud" ? "ksl-seg-btn--active" : ""],
                     "data-testid": "ksl-source-cloud",
-                    onClick: () => {
-                      sourceFilter.value = "cloud"
-                      void loadProjectsAndRuns()
-                    },
+                    onClick: () => handleSourceFilterChange("cloud"),
                   },
                   tr("studio.sourceCloud", {}),
                 ),
@@ -779,29 +1481,51 @@ export function createStudioView(store) {
                 "select",
                 {
                   class: "ksl-select",
-                  value: activeProject.value,
+                  value: activeCompositeProject.value,
                   "aria-label": tr("studio.projectLabel", {}),
                   "data-testid": "ksl-project-select",
                   onChange: (ev) => {
-                    activeProject.value = ev.target.value
-                    const found = findProjectRecord(activeProject.value)
-                    activeProjectSource.value = found && found.source === "cloud" ? "cloud" : "local"
+                    const chosenComposite = ev.target.value
+                    if (chosenComposite === activeCompositeProject.value) return
+                    const found = findProjectRecord(chosenComposite)
+                    const parsed = parseCompositeProjectKey(chosenComposite)
+                    const nextSource = found ? resolveProjectSource(found) : parsed.source || "local"
+                    const nextProject = found ? resolveProjectKey(found) : parsed.projectKey
+                    switchProjectContext(nextSource, nextProject)
                     void loadRunsForProject()
                   },
                 },
                 store.state.projects.length === 0
                   ? [h("option", { value: "" }, tr("studio.projectEmpty", {}))]
                   : store.state.projects.map((p) => {
+                      const compositeKey = resolveCompositeProjectKey(p)
                       const projectKey = resolveProjectKey(p)
+                      const sourceLabel =
+                        resolveProjectSource(p) === "cloud"
+                          ? tr("studio.sourceCloud", {})
+                          : tr("studio.sourceLocal", {})
                       return h(
                         "option",
-                        { key: `${p.source}-${projectKey}`, value: projectKey },
-                        `${p.name || projectKey} (${p.run_count ?? 0})`,
+                        { key: compositeKey, value: compositeKey },
+                        `${p.name || projectKey} [${sourceLabel}] (${p.run_count ?? 0})`,
                       )
                     }),
               ),
             ]),
             h("div", { class: "ksl-topbar-right" }, [
+              store.state.overviewState === "loading"
+                ? h(
+                    "span",
+                    { class: "ksl-sync-pill", "data-testid": "ksl-overview-loading" },
+                    tr("studio.overviewLoading", {}),
+                  )
+                : store.state.overviewState === "degraded"
+                  ? h(
+                      "span",
+                      { class: "ksl-sync-pill ksl-sync-pill--warn", "data-testid": "ksl-overview-degraded" },
+                      tr("studio.overviewDegraded", {}),
+                    )
+                  : null,
               h(
                 "button",
                 {
@@ -819,7 +1543,7 @@ export function createStudioView(store) {
                   class: "ksl-btn ksl-btn--sm",
                   disabled: store.state.loadingProjects || store.state.loadingRuns,
                   "data-testid": "ksl-refresh-btn",
-                  onClick: () => void loadProjectsAndRuns(),
+                  onClick: () => void loadProjectsAndRuns(activeProject.value),
                 },
                 [iconRefresh(), h("span", null, tr("studio.refresh", {}))],
               ),
@@ -874,6 +1598,7 @@ export function createStudioView(store) {
                 "data-testid": "ksl-run-search",
                 onInput: (ev) => {
                   runSearch.value = ev.target.value
+                  syncStudioPersistence()
                 },
               }),
               h("div", { class: "ksl-sidebar-actions" }, [
@@ -961,9 +1686,7 @@ export function createStudioView(store) {
                     "aria-selected": String(activeTab.value === "curves"),
                     class: ["ksl-tab", activeTab.value === "curves" ? "ksl-tab--active" : ""],
                     "data-testid": "ksl-tab-curves",
-                    onClick: () => {
-                      activeTab.value = "curves"
-                    },
+                    onClick: () => switchStudioTab("curves"),
                   },
                   tr("studio.tabCurves", {}),
                 ),
@@ -975,9 +1698,7 @@ export function createStudioView(store) {
                     "aria-selected": String(activeTab.value === "samples"),
                     class: ["ksl-tab", activeTab.value === "samples" ? "ksl-tab--active" : ""],
                     "data-testid": "ksl-tab-samples",
-                    onClick: () => {
-                      activeTab.value = "samples"
-                    },
+                    onClick: () => switchStudioTab("samples"),
                   },
                   tr("studio.tabSamples", {}),
                 ),
@@ -989,9 +1710,7 @@ export function createStudioView(store) {
                     "aria-selected": String(activeTab.value === "config"),
                     class: ["ksl-tab", activeTab.value === "config" ? "ksl-tab--active" : ""],
                     "data-testid": "ksl-tab-config",
-                    onClick: () => {
-                      activeTab.value = "config"
-                    },
+                    onClick: () => switchStudioTab("config"),
                   },
                   tr("studio.tabConfig", {}),
                 ),
@@ -1003,9 +1722,7 @@ export function createStudioView(store) {
                     "aria-selected": String(activeTab.value === "diagnostics"),
                     class: ["ksl-tab", activeTab.value === "diagnostics" ? "ksl-tab--active" : ""],
                     "data-testid": "ksl-tab-diagnostics",
-                    onClick: () => {
-                      activeTab.value = "diagnostics"
-                    },
+                    onClick: () => switchStudioTab("diagnostics"),
                   },
                   tr("studio.tabDiagnostics", {}),
                 ),

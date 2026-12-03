@@ -1091,3 +1091,44 @@
   border-radius: 0.42rem;
   border: 1px solid var(--ksl-border);
 }
+
+.ksl-sync-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.32rem;
+  padding: 0.16rem 0.5rem;
+  border-radius: 9999px;
+  border: 1px solid color-mix(in srgb, var(--ksl-accent) 35%, transparent);
+  background: color-mix(in srgb, var(--ksl-accent) 10%, transparent);
+  color: var(--ksl-accent);
+  font-size: 0.7rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.ksl-sync-pill--warn {
+  border-color: color-mix(in srgb, var(--ksl-warn) 42%, transparent);
+  background: color-mix(in srgb, var(--ksl-warn) 12%, transparent);
+  color: #d97706;
+}
+
+.ksl-live-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.28rem;
+  padding: 0.12rem 0.45rem;
+  border-radius: 9999px;
+  border: 1px solid color-mix(in srgb, var(--ksl-ok) 40%, transparent);
+  background: color-mix(in srgb, var(--ksl-ok) 12%, transparent);
+  color: #059669;
+  font-size: 0.68rem;
+  font-weight: 600;
+  text-transform: uppercase;
+}
+
+.ksl-live-dot {
+  width: 0.42rem;
+  height: 0.42rem;
+  border-radius: 9999px;
+  background: currentColor;
+}

@@ -6,7 +6,7 @@
  * and quick actions to open Studio, refresh, or copy the diagnostic brief.
  */
 
-import { Teleport, computed, defineComponent, h, onBeforeUnmount, onMounted, ref, watch } from "vue"
+import { Teleport, computed, defineComponent, h, onBeforeUnmount, onMounted, ref } from "vue"
 import { notify, useLocale, useOwner } from "@kohakuterrarium/ui-sdk"
 
 import { translateSwanLabText } from "./i18n.js"
@@ -85,7 +85,8 @@ function findVisibleDockPillBar(doc) {
 }
 
 function createQuickMonitorState(store) {
-  const owner = useOwner()
+  const owner = useOwner("package:kohaku-swanlab")
+  const unregisterOwner = store.registerOwner(owner)
   let locale = ref("en")
   try {
     locale = useLocale()
@@ -100,15 +101,6 @@ function createQuickMonitorState(store) {
   const pillEl = ref(null)
   const popoverEl = ref(null)
   const popoverStyle = ref({ position: "fixed", right: "16px", bottom: "56px", zIndex: "2460" })
-
-  watch(
-    () => owner.state.value,
-    (next) => {
-      store.attachOwner(owner)
-      if (next) store.applyOwnerState(next)
-    },
-    { immediate: true },
-  )
 
   const summary = computed(() => store.state.overview.status_summary)
   const recentRuns = computed(() => store.state.overview.recent_runs.slice(0, 5))
@@ -172,7 +164,6 @@ function createQuickMonitorState(store) {
   }
 
   function bindGlobalListeners() {
-    store.attachOwner(owner)
     store.schedulePoll()
     if (typeof document !== "undefined") {
       document.addEventListener("pointerdown", onDocPointerDown, true)
@@ -191,6 +182,7 @@ function createQuickMonitorState(store) {
       window.removeEventListener("keydown", onWinKeydown)
       window.removeEventListener("resize", onWinResize)
     }
+    unregisterOwner()
   }
 
   async function handleRefresh() {
@@ -282,6 +274,19 @@ function createQuickMonitorState(store) {
             h("div", { class: "ksl-popover-title-wrap" }, [
               h("span", { class: "ksl-popover-title" }, tr("status.popoverTitle", {})),
               h("span", { class: "ksl-popover-subline" }, pillText.value),
+              store.state.overviewState === "loading"
+                ? h(
+                    "span",
+                    { class: "ksl-sync-pill", "data-testid": "ksl-status-overview-loading" },
+                    tr("studio.overviewLoading", {}),
+                  )
+                : store.state.overviewState === "degraded"
+                  ? h(
+                      "span",
+                      { class: "ksl-sync-pill ksl-sync-pill--warn", "data-testid": "ksl-status-overview-degraded" },
+                      tr("studio.overviewDegraded", {}),
+                    )
+                  : null,
             ]),
             h("div", { class: "ksl-popover-actions" }, [
               h(
@@ -445,53 +450,99 @@ export function createDockStageOverlay(store) {
     setup() {
       const monitor = createQuickMonitorState(store)
       const dockSlotEl = ref(null)
+      let ownSlotEl = null
       let observer = null
+      let observedPillBar = null
+      let observedChain = []
+      let observingBody = false
       let rafId = null
 
       function removeDockSlot() {
-        const current = dockSlotEl.value
+        const target = ownSlotEl || dockSlotEl.value
+        ownSlotEl = null
         dockSlotEl.value = null
-        if (current && current.parentNode) {
-          current.parentNode.removeChild(current)
+        if (target && target.parentNode) {
+          target.parentNode.removeChild(target)
         }
-        if (typeof document !== "undefined" && typeof document.querySelectorAll === "function") {
-          for (const stray of document.querySelectorAll(`[data-test="${DOCK_SLOT_ATTR}"]`)) {
-            if (stray.parentNode) stray.parentNode.removeChild(stray)
+      }
+
+      function configureNarrowObserver(pillBar) {
+        if (!observer || typeof document === "undefined") return
+        if (!pillBar) {
+          if (!observingBody && document.body) {
+            observer.disconnect()
+            observer.observe(document.body, { childList: true, subtree: true })
+            observingBody = true
+            observedPillBar = null
+            observedChain = []
+          }
+          return
+        }
+        const chain = []
+        let cur = pillBar
+        while (cur && cur.nodeType === 1 && cur !== document.documentElement) {
+          chain.push(cur)
+          if (cur === document.body) break
+          cur = cur.parentNode
+        }
+        if (
+          !observingBody &&
+          observedPillBar === pillBar &&
+          chain.length === observedChain.length &&
+          chain.every((node, idx) => node === observedChain[idx])
+        ) {
+          return
+        }
+        observer.disconnect()
+        for (const node of chain) {
+          if (node === document.body) {
+            observer.observe(node, { childList: true, subtree: false })
+          } else {
+            observer.observe(node, {
+              childList: true,
+              subtree: false,
+              attributes: true,
+              attributeFilter: ["style", "class", "hidden", "aria-hidden"],
+            })
           }
         }
+        observedPillBar = pillBar
+        observedChain = chain
+        observingBody = false
       }
 
       function syncDockMount() {
         if (typeof document === "undefined") return
         const pillBar = findVisibleDockPillBar(document)
         if (!pillBar) {
-          if (dockSlotEl.value && dockSlotEl.value.isConnected === false) {
+          if (ownSlotEl && ownSlotEl.isConnected === false) {
             dockSlotEl.value = null
           }
+          configureNarrowObserver(null)
           return
         }
-        if (dockSlotEl.value && dockSlotEl.value.parentNode === pillBar) {
+        if (ownSlotEl && ownSlotEl.parentNode === pillBar) {
+          if (dockSlotEl.value !== ownSlotEl) {
+            dockSlotEl.value = ownSlotEl
+          }
+          configureNarrowObserver(pillBar)
           return
         }
-        let slot = null
-        for (const child of pillBar.children || []) {
-          const dt = typeof child.getAttribute === "function" ? child.getAttribute("data-test") : null
-          if (dt === DOCK_SLOT_ATTR) {
-            slot = child
-            break
-          }
+        if (!ownSlotEl) {
+          ownSlotEl = document.createElement("span")
+          ownSlotEl.className = "ksl-dock-slot"
+          ownSlotEl.setAttribute("data-test", DOCK_SLOT_ATTR)
         }
-        if (!slot) {
-          slot = document.createElement("span")
-          slot.className = "ksl-dock-slot"
-          slot.setAttribute("data-test", DOCK_SLOT_ATTR)
-          if (pillBar.firstChild) {
-            pillBar.insertBefore(slot, pillBar.firstChild)
-          } else {
-            pillBar.appendChild(slot)
-          }
+        if (ownSlotEl.parentNode && ownSlotEl.parentNode !== pillBar) {
+          ownSlotEl.parentNode.removeChild(ownSlotEl)
         }
-        dockSlotEl.value = slot
+        if (pillBar.firstChild) {
+          pillBar.insertBefore(ownSlotEl, pillBar.firstChild)
+        } else {
+          pillBar.appendChild(ownSlotEl)
+        }
+        dockSlotEl.value = ownSlotEl
+        configureNarrowObserver(pillBar)
       }
 
       function scheduleSync() {
@@ -508,13 +559,23 @@ export function createDockStageOverlay(store) {
 
       onMounted(() => {
         monitor.bindGlobalListeners()
-        syncDockMount()
-        if (typeof MutationObserver !== "undefined" && typeof document !== "undefined" && document.body) {
+        if (typeof MutationObserver !== "undefined") {
           observer = new MutationObserver(() => {
+            const visibleBar = typeof document !== "undefined" ? findVisibleDockPillBar(document) : null
+            if (
+              ownSlotEl &&
+              ownSlotEl.isConnected !== false &&
+              observedPillBar &&
+              ownSlotEl.parentNode === observedPillBar &&
+              visibleBar === observedPillBar &&
+              isElementVisible(observedPillBar)
+            ) {
+              return
+            }
             scheduleSync()
           })
-          observer.observe(document.body, { childList: true, subtree: true })
         }
+        syncDockMount()
       })
 
       onBeforeUnmount(() => {
@@ -526,6 +587,9 @@ export function createDockStageOverlay(store) {
           observer.disconnect()
           observer = null
         }
+        observedPillBar = null
+        observedChain = []
+        observingBody = false
         monitor.unbindGlobalListeners()
         removeDockSlot()
       })

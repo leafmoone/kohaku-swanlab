@@ -4,7 +4,7 @@
  * default source, local scan directories, and auto-poll interval via PackageUI ui_call.
  */
 
-import { computed, defineComponent, h, ref, watch } from "vue"
+import { computed, defineComponent, h, onBeforeUnmount, ref, watch } from "vue"
 import {
   ActionButton,
   SettingsGroup,
@@ -21,7 +21,8 @@ export function createSettingsView(store) {
   return defineComponent({
     name: "SwanLabSettingsView",
     setup() {
-      const owner = useOwner()
+      const owner = useOwner("package:kohaku-swanlab")
+      const unregisterOwner = store.registerOwner(owner)
       let locale = ref("en")
       try {
         locale = useLocale()
@@ -38,6 +39,7 @@ export function createSettingsView(store) {
       const newRootDraft = ref("")
       const pollIntervalDraft = ref(15)
       const busy = ref(false)
+      const isDirty = ref(false)
       const testStatus = ref(null)
 
       function syncDraftsFromSettings(s) {
@@ -50,14 +52,18 @@ export function createSettingsView(store) {
       }
 
       watch(
-        () => owner.state.value,
+        () => store.state.settings,
         (next) => {
-          store.attachOwner(owner)
-          if (next) store.applyOwnerState(next)
-          syncDraftsFromSettings(store.state.settings)
+          if (!isDirty.value) {
+            syncDraftsFromSettings(next)
+          }
         },
         { immediate: true },
       )
+
+      onBeforeUnmount(() => {
+        unregisterOwner()
+      })
 
       const keyStatusText = computed(() => {
         const s = store.state.settings
@@ -74,15 +80,18 @@ export function createSettingsView(store) {
         if (!trimmed) return
         if (!localRootsDraft.value.includes(trimmed)) {
           localRootsDraft.value = [...localRootsDraft.value, trimmed]
+          isDirty.value = true
         }
         newRootDraft.value = ""
       }
 
       function removeLocalRoot(idx) {
         localRootsDraft.value = localRootsDraft.value.filter((_item, i) => i !== idx)
+        isDirty.value = true
       }
 
       async function handleSaveSettings() {
+        if (store.state.settingsPending) return
         busy.value = true
         try {
           const payload = {
@@ -97,6 +106,8 @@ export function createSettingsView(store) {
           }
           await store.saveSettings(payload)
           apiKeyDraft.value = ""
+          isDirty.value = false
+          syncDraftsFromSettings(store.state.settings)
           notify(tr("settings.toastSaved", {}), "success")
         } catch (err) {
           notify(extractApiError(err, "Save settings failed"), "error")
@@ -106,6 +117,7 @@ export function createSettingsView(store) {
       }
 
       async function handleSaveAndTestCloud() {
+        if (store.state.settingsPending) return
         busy.value = true
         testStatus.value = null
         try {
@@ -129,6 +141,8 @@ export function createSettingsView(store) {
           }
           const result = await store.testCloudConnection(testPayload)
           apiKeyDraft.value = ""
+          isDirty.value = false
+          syncDraftsFromSettings(store.state.settings)
           if (result && result.ok) {
             testStatus.value = {
               ok: true,
@@ -158,11 +172,14 @@ export function createSettingsView(store) {
       }
 
       async function handleClearKey() {
+        if (store.state.settingsPending) return
         busy.value = true
         testStatus.value = null
         try {
           await store.saveSettings({ clear_api_key: true })
           apiKeyDraft.value = ""
+          isDirty.value = false
+          syncDraftsFromSettings(store.state.settings)
           notify(tr("settings.toastKeyCleared", {}), "success")
         } catch (err) {
           notify(extractApiError(err, "Failed to clear key"), "error")
@@ -173,6 +190,13 @@ export function createSettingsView(store) {
 
       return () =>
         h("div", { class: "ksl-settings", "data-testid": "ksl-settings-root" }, [
+          store.state.settingsPending
+            ? h(
+                "div",
+                { class: "ksl-sync-pill", "data-testid": "ksl-settings-pending" },
+                tr("settings.loadingSaved", {}),
+              )
+            : null,
           h(
             SettingsGroup,
             {
@@ -197,7 +221,7 @@ export function createSettingsView(store) {
                           {
                             variant: "primary",
                             size: "sm",
-                            disabled: busy.value,
+                            disabled: busy.value || store.state.settingsPending,
                             "data-testid": "ksl-settings-test-cloud",
                             onClick: () => void handleSaveAndTestCloud(),
                           },
@@ -208,7 +232,7 @@ export function createSettingsView(store) {
                           {
                             variant: "danger",
                             size: "sm",
-                            disabled: busy.value || store.state.settings.api_key_source !== "saved",
+                            disabled: busy.value || store.state.settingsPending || store.state.settings.api_key_source !== "saved",
                             "data-testid": "ksl-settings-clear-key",
                             onClick: () => void handleClearKey(),
                           },
@@ -226,6 +250,7 @@ export function createSettingsView(store) {
                           "data-testid": "ksl-settings-api-key",
                           onInput: (ev) => {
                             apiKeyDraft.value = ev.target.value
+                            isDirty.value = true
                           },
                         }),
                         testStatus.value
@@ -260,6 +285,7 @@ export function createSettingsView(store) {
                         "data-testid": "ksl-settings-api-host",
                         onInput: (ev) => {
                           apiHostDraft.value = ev.target.value
+                          isDirty.value = true
                         },
                       }),
                   },
@@ -280,6 +306,7 @@ export function createSettingsView(store) {
                         "data-testid": "ksl-settings-web-host",
                         onInput: (ev) => {
                           webHostDraft.value = ev.target.value
+                          isDirty.value = true
                         },
                       }),
                   },
@@ -301,6 +328,7 @@ export function createSettingsView(store) {
                           "data-testid": "ksl-settings-default-source",
                           onChange: (ev) => {
                             defaultSourceDraft.value = ev.target.value
+                            isDirty.value = true
                           },
                         },
                         [
@@ -327,7 +355,7 @@ export function createSettingsView(store) {
                   {
                     variant: "primary",
                     size: "sm",
-                    disabled: busy.value,
+                    disabled: busy.value || store.state.settingsPending,
                     "data-testid": "ksl-settings-save",
                     onClick: () => void handleSaveSettings(),
                   },
@@ -411,6 +439,7 @@ export function createSettingsView(store) {
                         "data-testid": "ksl-settings-poll-interval",
                         onInput: (ev) => {
                           pollIntervalDraft.value = clampNumber(ev.target.value, 5, 120, 15)
+                          isDirty.value = true
                         },
                       }),
                   },

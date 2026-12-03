@@ -45,6 +45,9 @@ class Run:
     media: dict[str, dict[int, tuple[Sample, ...]]] = field(default_factory=dict)
     logs: tuple[Log, ...] = ()
     step: int | None = None
+    signature: tuple = ()
+    log_errors: tuple[Log, ...] = ()
+    log_counts: tuple[int, int] = (0, 0)
 
     @property
     def latest_step(self) -> int | None:

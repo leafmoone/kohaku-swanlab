@@ -14,50 +14,61 @@ CHUNK = struct.Struct("<IHB")
 
 def records(path: Path) -> Iterator[tuple[int, bytes]]:
     with path.open("rb") as stream:
-        header = stream.read(HEADER.size)
-        if len(header) != HEADER.size:
-            raise ValueError("Incomplete SwanLab header")
-        ident, magic, version = HEADER.unpack(header)
-        if ident != b":SWL" or magic != 0xE1D6 or version not in (1, 2):
-            raise ValueError("Unsupported SwanLab header")
-        pending = None
-        size = BLOCK - HEADER.size
-        while block := stream.read(size):
-            offset = 0
-            while offset + CHUNK.size <= len(block):
-                checksum, length, kind = CHUNK.unpack_from(block, offset)
-                if not (checksum or length or kind):
-                    break
-                offset += CHUNK.size
-                if offset + length > len(block):
-                    if len(block) < size:
-                        # A live writer may not have flushed the final physical record yet.
-                        return
-                    LOG.warning("Ignoring malformed SwanLab block in %s", path.name)
+        for version, data, _ in scan(stream, 0):
+            yield version, data
+
+
+def scan(stream, start, limit=None):
+    """Yield complete logical records with absolute, resumable end offsets."""
+    stream.seek(0)
+    header = stream.read(HEADER.size)
+    if len(header) != HEADER.size:
+        raise ValueError("Incomplete SwanLab header")
+    ident, magic, version = HEADER.unpack(header)
+    if ident != b":SWL" or magic != 0xE1D6 or version not in (1, 2):
+        raise ValueError("Unsupported SwanLab header")
+    stream.seek(start or HEADER.size)
+    pending = None
+    while True:
+        base = stream.tell()
+        size = BLOCK - base % BLOCK
+        block = stream.read(size if limit is None else min(size, max(0, limit - base)))
+        if not block:
+            break
+        offset = 0
+        while offset + CHUNK.size <= len(block):
+            checksum, length, kind = CHUNK.unpack_from(block, offset)
+            if not (checksum or length or kind):
+                break
+            offset += CHUNK.size
+            if offset + length > len(block):
+                if len(block) < size:
+                    # A live writer may not have flushed the final physical record yet.
+                    return
+                LOG.warning("Ignoring malformed SwanLab block")
+                pending = None
+                break
+            data = block[offset : offset + length]
+            offset += length
+            if (
+                kind not in (1, 2, 3, 4)
+                or zlib.crc32(data, zlib.crc32(bytes((kind,)))) != checksum
+            ):
+                LOG.warning("Ignoring corrupted SwanLab record")
+                pending = None
+                continue
+            if kind == 1:
+                pending = None
+                yield version, data, base + offset
+            elif kind == 2:
+                pending = bytearray(data)
+            elif pending is not None:
+                pending.extend(data)
+                if kind == 4:
+                    yield version, bytes(pending), base + offset
                     pending = None
-                    break
-                data = block[offset : offset + length]
-                offset += length
-                if (
-                    kind not in (1, 2, 3, 4)
-                    or zlib.crc32(data, zlib.crc32(bytes((kind,)))) != checksum
-                ):
-                    LOG.warning("Ignoring corrupted SwanLab record in %s", path.name)
-                    pending = None
-                    continue
-                if kind == 1:
-                    pending = None
-                    yield version, data
-                elif kind == 2:
-                    pending = bytearray(data)
-                elif pending is not None:
-                    pending.extend(data)
-                    if kind == 4:
-                        yield version, bytes(pending)
-                        pending = None
-                else:
-                    LOG.warning("Ignoring orphan SwanLab fragment in %s", path.name)
-            size = BLOCK
+            else:
+                LOG.warning("Ignoring orphan SwanLab fragment")
 
 
 def _varint(data: bytes, offset: int) -> tuple[int, int]:
