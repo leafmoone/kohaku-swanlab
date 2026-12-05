@@ -27,16 +27,24 @@ function resolveThemeColor(el, varName, fallback) {
 
 function findNearestPoint(seriesPoints, targetStep) {
   if (!seriesPoints || seriesPoints.length === 0) return null
-  let best = seriesPoints[0]
-  let bestDist = Math.abs(best.step - targetStep)
-  for (let i = 1; i < seriesPoints.length; i += 1) {
-    const dist = Math.abs(seriesPoints[i].step - targetStep)
-    if (dist < bestDist) {
-      best = seriesPoints[i]
-      bestDist = dist
+  let lo = 0
+  let hi = seriesPoints.length - 1
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1
+    if (seriesPoints[mid].step < targetStep) {
+      lo = mid + 1
+    } else {
+      hi = mid
     }
   }
-  return best
+  const cand = seriesPoints[lo]
+  if (lo > 0) {
+    const prev = seriesPoints[lo - 1]
+    if (Math.abs(prev.step - targetStep) <= Math.abs(cand.step - targetStep)) {
+      return prev
+    }
+  }
+  return cand
 }
 
 export const MetricChart = defineComponent({
@@ -56,6 +64,14 @@ export const MetricChart = defineComponent({
     const hoverInfo = ref(null)
     let resizeObserver = null
     let layoutBounds = null
+    let baseCanvas = null
+    let themeColors = {
+      grid: "rgba(128, 128, 128, 0.18)",
+      axis: "#767676",
+      cross: "rgba(128, 128, 128, 0.45)",
+    }
+    let pendingPointerX = null
+    let hoverRafId = 0
 
     const processedSeries = computed(() => {
       const list = Array.isArray(props.seriesList) ? props.seriesList : []
@@ -68,12 +84,77 @@ export const MetricChart = defineComponent({
     })
 
     function transformY(val) {
-      if (!props.logY) return val
-      if (!(val > 0)) return null
-      return Math.log10(val)
+      if (val === null || val === undefined) return null
+      const num = Number(val)
+      if (!Number.isFinite(num)) return null
+      if (!props.logY) return num
+      if (!(num > 0)) return null
+      return Math.log10(num)
     }
 
-    function drawChart() {
+    function refreshThemeColors(wrap) {
+      themeColors = {
+        grid: resolveThemeColor(wrap, "--ksl-grid", "rgba(128, 128, 128, 0.18)"),
+        axis: resolveThemeColor(wrap, "--ksl-muted", "#767676"),
+        cross: resolveThemeColor(wrap, "--ksl-crosshair", "rgba(128, 128, 128, 0.45)"),
+      }
+    }
+
+    function compositeOverlay() {
+      const canvas = canvasEl.value
+      if (!canvas) return
+      const ctx = typeof canvas.getContext === "function" ? canvas.getContext("2d") : null
+      if (!ctx) return
+      const dpr = layoutBounds
+        ? layoutBounds.dpr
+        : typeof window !== "undefined"
+          ? Math.min(2, Number(window.devicePixelRatio) || 1)
+          : 1
+      ctx.setTransform(1, 0, 0, 1, 0, 0)
+      ctx.clearRect(0, 0, canvas.width, canvas.height)
+      if (baseCanvas && baseCanvas.width > 0 && baseCanvas.height > 0) {
+        ctx.drawImage(baseCanvas, 0, 0)
+      }
+      if (!layoutBounds) return
+      const hover = hoverInfo.value
+      if (!hover || !Number.isFinite(hover.step)) return
+
+      const { plotW, plotH, minX, maxX, minY, maxY } = layoutBounds
+      const toX = (step) => PAD_LEFT + ((step - minX) / (maxX - minX)) * plotW
+      const toY = (tVal) => PAD_TOP + (1 - (tVal - minY) / (maxY - minY)) * plotH
+
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+      const cx = toX(hover.step)
+      if (cx >= PAD_LEFT && cx <= PAD_LEFT + plotW) {
+        ctx.save()
+        ctx.strokeStyle = themeColors.cross
+        ctx.lineWidth = 1
+        ctx.setLineDash([4, 3])
+        ctx.beginPath()
+        ctx.moveTo(cx, PAD_TOP)
+        ctx.lineTo(cx, PAD_TOP + plotH)
+        ctx.stroke()
+        ctx.restore()
+
+        for (const item of hover.items) {
+          const ty = transformY(item.smoothed)
+          if (ty === null) continue
+          const px = toX(item.step)
+          const py = toY(ty)
+          ctx.save()
+          ctx.fillStyle = item.color
+          ctx.beginPath()
+          ctx.arc(px, py, 3.6, 0, Math.PI * 2)
+          ctx.fill()
+          ctx.strokeStyle = "#ffffff"
+          ctx.lineWidth = 1.2
+          ctx.stroke()
+          ctx.restore()
+        }
+      }
+    }
+
+    function drawBase() {
       const canvas = canvasEl.value
       const wrap = wrapEl.value
       if (!canvas || !wrap) return
@@ -83,20 +164,29 @@ export const MetricChart = defineComponent({
       const cssW = Math.max(220, Math.round(rect.width || 420))
       const cssH = Math.max(160, Math.round(rect.height || 220))
       const dpr = typeof window !== "undefined" ? Math.min(2, Number(window.devicePixelRatio) || 1) : 1
+      const pixelW = Math.round(cssW * dpr)
+      const pixelH = Math.round(cssH * dpr)
 
-      if (canvas.width !== Math.round(cssW * dpr)) canvas.width = Math.round(cssW * dpr)
-      if (canvas.height !== Math.round(cssH * dpr)) canvas.height = Math.round(cssH * dpr)
+      if (canvas.width !== pixelW) canvas.width = pixelW
+      if (canvas.height !== pixelH) canvas.height = pixelH
       canvas.style.width = `${cssW}px`
       canvas.style.height = `${cssH}px`
 
-      const ctx = typeof canvas.getContext === "function" ? canvas.getContext("2d") : null
+      if (!baseCanvas && typeof document !== "undefined") {
+        baseCanvas = document.createElement("canvas")
+      }
+      if (!baseCanvas) return
+      if (baseCanvas.width !== pixelW) baseCanvas.width = pixelW
+      if (baseCanvas.height !== pixelH) baseCanvas.height = pixelH
+
+      const ctx = typeof baseCanvas.getContext === "function" ? baseCanvas.getContext("2d") : null
       if (!ctx) return
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
       ctx.clearRect(0, 0, cssW, cssH)
 
-      const gridColor = resolveThemeColor(wrap, "--ksl-grid", "rgba(128, 128, 128, 0.18)")
-      const axisText = resolveThemeColor(wrap, "--ksl-muted", "#767676")
-      const crossColor = resolveThemeColor(wrap, "--ksl-crosshair", "rgba(128, 128, 128, 0.45)")
+      refreshThemeColors(wrap)
+      const gridColor = themeColors.grid
+      const axisText = themeColors.axis
 
       const plotW = Math.max(40, cssW - PAD_LEFT - PAD_RIGHT)
       const plotH = Math.max(40, cssH - PAD_TOP - PAD_BOTTOM)
@@ -130,6 +220,7 @@ export const MetricChart = defineComponent({
         ctx.font = "12px ui-monospace, SFMono-Regular, Menlo, monospace"
         ctx.textAlign = "center"
         ctx.fillText("--", cssW / 2, cssH / 2)
+        compositeOverlay()
         return
       }
 
@@ -147,7 +238,7 @@ export const MetricChart = defineComponent({
         maxY += yPad
       }
 
-      layoutBounds = { cssW, cssH, plotW, plotH, minX, maxX, minY, maxY }
+      layoutBounds = { cssW, cssH, dpr, plotW, plotH, minX, maxX, minY, maxY }
 
       const toX = (step) => PAD_LEFT + ((step - minX) / (maxX - minX)) * plotW
       const toY = (tVal) => PAD_TOP + (1 - (tVal - minY) / (maxY - minY)) * plotH
@@ -195,7 +286,7 @@ export const MetricChart = defineComponent({
           ctx.beginPath()
           let started = false
           for (const pt of s.points) {
-            const ty = transformY(pt.raw)
+            const ty = pt.raw === null ? null : transformY(pt.raw)
             if (ty === null) {
               started = false
               continue
@@ -222,7 +313,7 @@ export const MetricChart = defineComponent({
         ctx.beginPath()
         let started = false
         for (const pt of s.points) {
-          const ty = transformY(pt.smoothed)
+          const ty = pt.raw === null ? null : transformY(pt.smoothed)
           if (ty === null) {
             started = false
             continue
@@ -240,48 +331,18 @@ export const MetricChart = defineComponent({
         ctx.restore()
       }
 
-      const hover = hoverInfo.value
-      if (hover && Number.isFinite(hover.step)) {
-        const cx = toX(hover.step)
-        if (cx >= PAD_LEFT && cx <= PAD_LEFT + plotW) {
-          ctx.save()
-          ctx.strokeStyle = crossColor
-          ctx.lineWidth = 1
-          ctx.setLineDash([4, 3])
-          ctx.beginPath()
-          ctx.moveTo(cx, PAD_TOP)
-          ctx.lineTo(cx, PAD_TOP + plotH)
-          ctx.stroke()
-          ctx.restore()
-
-          for (const item of hover.items) {
-            const ty = transformY(item.smoothed)
-            if (ty === null) continue
-            const px = toX(item.step)
-            const py = toY(ty)
-            ctx.save()
-            ctx.fillStyle = item.color
-            ctx.beginPath()
-            ctx.arc(px, py, 3.6, 0, Math.PI * 2)
-            ctx.fill()
-            ctx.strokeStyle = "#ffffff"
-            ctx.lineWidth = 1.2
-            ctx.stroke()
-            ctx.restore()
-          }
-        }
-      }
+      compositeOverlay()
     }
 
-    function onPointerMove(ev) {
+    function applyHoverAtX(clientX) {
       if (!layoutBounds || !canvasEl.value) return
       const rect = canvasEl.value.getBoundingClientRect()
-      const relX = ev.clientX - rect.left
+      const relX = clientX - rect.left
       const { plotW, minX, maxX, cssW } = layoutBounds
       if (relX < PAD_LEFT || relX > PAD_LEFT + plotW) {
         if (hoverInfo.value !== null) {
           hoverInfo.value = null
-          drawChart()
+          compositeOverlay()
         }
         return
       }
@@ -293,7 +354,7 @@ export const MetricChart = defineComponent({
 
       for (const s of processedSeries.value) {
         const pt = findNearestPoint(s.points, targetStep)
-        if (!pt) continue
+        if (!pt || pt.raw === null) continue
         const dist = Math.abs(pt.step - targetStep)
         if (dist < minSnapDist) {
           minSnapDist = dist
@@ -314,37 +375,65 @@ export const MetricChart = defineComponent({
         alignRight: relX > cssW * 0.58,
         items,
       }
-      drawChart()
+      compositeOverlay()
+    }
+
+    function onPointerMove(ev) {
+      if (!layoutBounds || !canvasEl.value) return
+      pendingPointerX = ev.clientX
+      if (hoverRafId) return
+      const schedule =
+        typeof requestAnimationFrame === "function"
+          ? requestAnimationFrame
+          : (cb) => setTimeout(cb, 0)
+      hoverRafId = schedule(() => {
+        hoverRafId = 0
+        if (pendingPointerX !== null) {
+          const x = pendingPointerX
+          pendingPointerX = null
+          applyHoverAtX(x)
+        }
+      })
     }
 
     function onPointerLeave() {
+      pendingPointerX = null
+      if (hoverRafId && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(hoverRafId)
+        hoverRafId = 0
+      }
       if (hoverInfo.value !== null) {
         hoverInfo.value = null
-        drawChart()
+        compositeOverlay()
       }
     }
 
     onMounted(() => {
-      drawChart()
+      drawBase()
       if (typeof ResizeObserver !== "undefined" && wrapEl.value) {
         resizeObserver = new ResizeObserver(() => {
-          drawChart()
+          drawBase()
         })
         resizeObserver.observe(wrapEl.value)
       }
     })
 
     onBeforeUnmount(() => {
+      if (hoverRafId && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(hoverRafId)
+        hoverRafId = 0
+      }
       if (resizeObserver) {
         resizeObserver.disconnect()
         resizeObserver = null
       }
+      baseCanvas = null
     })
 
     watch(
       [processedSeries, () => props.smoothing, () => props.logY],
       () => {
-        drawChart()
+        drawBase()
       },
       { deep: false },
     )

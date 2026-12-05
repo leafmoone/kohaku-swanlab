@@ -51,8 +51,16 @@ export function computeEmaSeries(points, smoothing) {
     const pt = points[i]
     if (!pt || typeof pt !== "object") continue
     const step = Number(pt.step)
+    if (!Number.isFinite(step)) continue
+    if (pt.value === null || pt.value === undefined || pt.value === "") {
+      result.push({ step, raw: null, smoothed: null })
+      continue
+    }
     const rawVal = Number(pt.value)
-    if (!Number.isFinite(step) || !Number.isFinite(rawVal)) continue
+    if (!Number.isFinite(rawVal)) {
+      result.push({ step, raw: null, smoothed: null })
+      continue
+    }
 
     if (beta <= 0.001) {
       result.push({ step, raw: rawVal, smoothed: rawVal })
@@ -127,6 +135,16 @@ export function buildSparklinePoints(values, width, height, padding) {
     coords.push(`${x.toFixed(1)},${y.toFixed(1)}`)
   }
   return coords.join(" ")
+}
+
+/**
+ * Format a run step value, preserving 0 while rendering missing/invalid steps as an em-dash.
+ */
+export function formatRunStep(step) {
+  if (step === null || step === undefined || step === "") return "—"
+  const num = Number(step)
+  if (!Number.isFinite(num)) return "—"
+  return String(Math.round(num))
 }
 
 /**
@@ -505,7 +523,7 @@ export function buildDiagnosticBrief(compareData, overview) {
         ? `${r.primary_metric_key}=${formatMetricValue(r.primary_metric_latest)}`
         : "--"
       const alert = r.alert_summary ? ` | ${r.alert_summary}` : ""
-      lines.push(`- ${r.name || r.run_id} (${r.project || "-"}) [${r.state || "UNKNOWN"}] step=${r.latest_step ?? 0} ${metric}${alert}`)
+      lines.push(`- ${r.name || r.run_id} (${r.project || "-"}) [${r.state || "UNKNOWN"}] step=${formatRunStep(r.latest_step)} ${metric}${alert}`)
     }
   }
   return lines.join("\n")

@@ -18,6 +18,7 @@ import httpx
 from .analysis import Point
 from .cache import Cache, parallel, remaining, trace
 from .models import (
+    STALE_RUNNING_SECONDS,
     Log,
     Run,
     Sample,
@@ -28,6 +29,7 @@ from .models import (
     media_kind,
     number,
     obj,
+    run_state,
     timestamp,
 )
 from .settings import SwanLabError
@@ -45,6 +47,7 @@ LOG = logging.getLogger(__name__)
 _SESSIONS = Cache(128)
 _DATA = Cache(512)
 _REFS = Cache(512)
+_SERIES = Cache(1024)
 _POOL = None
 _IN_REQUEST = ContextVar("swanlab_http_read", default=False)
 
@@ -569,13 +572,29 @@ class CloudClient:
         rows_and_keys: list[tuple[dict, str]],
         num: int = 120,
     ) -> dict[str, dict[str, tuple[Point, ...]]]:
+        if not rows_and_keys:
+            return {}
+        namespace = self._cache_key, self.session().generation, project_id
         columns = {}
+        ttls = {}
         for raw, key in rows_and_keys:
             ref = self.ref(project_id, raw)
             if ref["experimentId"] and key:
                 ref.pop("projectId")
-                columns[ref["experimentId"], key] = ref | {"key": key}
-        pairs = list(columns)
+                rid = ref["experimentId"]
+                columns[rid, key] = ref | {"key": key}
+                terminal = run_state(raw.get("state", raw.get("status"))) in (
+                    "finished",
+                    "aborted",
+                    "crashed",
+                )
+                ttls[rid] = (
+                    30
+                    if terminal and (raw.get("finishedAt") or raw.get("finished_at"))
+                    else 5
+                )
+        cached = {pair: _SERIES.peek((*namespace, *pair, num)) for pair in columns}
+        pairs = [pair for pair in columns if cached[pair] is None]
         result: dict[str, dict[str, tuple[Point, ...]]] = {}
 
         def fetch(offset):
@@ -594,8 +613,13 @@ class CloudClient:
             return _series_by_experiment(payload, batch)
 
         for values in parallel(fetch, range(0, len(pairs), _MAX_METRIC_KEY_BATCH_SIZE)):
-            for (run_id, key), rows in values.items():
-                result.setdefault(run_id, {})[key] = _points(rows)
+            for pair, rows in values.items():
+                cached[pair] = points = _points(rows)
+                if points:
+                    _SERIES.seed((*namespace, *pair, num), ttls[pair[0]], points)
+        for (run_id, key), points in cached.items():
+            if points is not None:
+                result.setdefault(run_id, {})[key] = points
         return result
 
     def samples(
@@ -752,19 +776,37 @@ class CloudClient:
             if last_point is not None and finished is not None and last_point > finished
             else finished
         )
+        now = time.time()
         state = active_run_state(
             raw.get("state", raw.get("status")),
             end_of_activity,
             last_active,
-            time.time(),
+            now,
         )
+        if (
+            run_state(raw.get("state", raw.get("status"))) == "running"
+            and finished is None
+            and last_point is None
+            and (created is None or now - created > STALE_RUNNING_SECONDS)
+        ):
+            state = "unknown"
         summary = {key: _summary_entry(entry) for key, entry in summary.items()}
         steps = [
-            step for entry in summary.values() if isinstance(step := entry["step"], int)
+            step
+            for entry in summary.values()
+            if isinstance(step := entry["step"], int) and step >= 0
         ]
-        latest = integer(raw.get("latestStep", raw.get("latest_step")))
-        if latest is not None:
-            steps.append(latest)
+        steps.extend(pts[-1].step for pts in series.values() if pts)
+        latest = max(steps, default=None)
+        if latest is None:
+            latest = next(
+                (
+                    v
+                    for k in ("latestStep", "latest_step")
+                    if type(v := raw.get(k)) is int and v >= 0
+                ),
+                None,
+            )
         return Run(
             run_id,
             str(raw.get("name") or run_id),
@@ -778,7 +820,17 @@ class CloudClient:
             summary=summary,
             series=series,
             media=media,
-            step=max(steps, default=None),
+            step=latest,
+            signature=(
+                self._cache_key,
+                project,
+                run_id,
+                state,
+                latest,
+                tuple(
+                    (k, len(p), p[-1].step, p[-1].value) for k, p in series.items() if p
+                ),
+            ),
         )
 
 

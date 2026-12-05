@@ -21,6 +21,7 @@ import {
   flattenDiagnostics,
   formatRefreshTime,
   formatRunState,
+  formatRunStep,
   isAbortError,
   makeCompositeProjectKey,
   MAX_COMPARE_RUNS,
@@ -34,6 +35,8 @@ import {
 } from "./utils.js"
 
 const LOG_LIVE_POLL_INTERVAL_MS = 4000
+const RUN_SELECT_DEBOUNCE_MS = 120
+const FRESH_RUNS_CACHE_TTL_MS = 5000
 
 const MetricChart = defineAsyncComponent(() =>
   import("./MetricChart.js").then((mod) => mod.MetricChart),
@@ -158,6 +161,7 @@ export function createStudioView(store) {
       let logsController = null
       let inFlightLogSig = ""
       let logPollTimer = null
+      let compareDebounceTimer = null
       let visibilityBound = false
       let viewUnmounted = false
 
@@ -207,7 +211,12 @@ export function createStudioView(store) {
             undefined,
           )
           if (warmCompare && warmCompare.data) {
-            store.state.compareData = warmCompare.data
+            store.applyCompareSnapshot(
+              activeProjectSource.value,
+              activeProject.value,
+              validSelected,
+              warmCompare.data,
+            )
           }
           if (logRunId.value && logLines.value.length === 0) {
             const warmLogs = store.getCachedLogs(
@@ -301,6 +310,40 @@ export function createStudioView(store) {
         ),
       )
 
+      const seriesByMetric = computed(() => {
+        const result = new Map()
+        const curves =
+          currentCompareData.value && currentCompareData.value.curves
+            ? currentCompareData.value.curves
+            : null
+        if (!curves || typeof curves !== "object") return result
+        const runs = comparedRuns.value
+        const colors = runColorMap.value
+        for (const metricKey of Object.keys(curves)) {
+          const metricCurves = curves[metricKey]
+          if (!metricCurves || typeof metricCurves !== "object") continue
+          const list = []
+          for (const run of runs) {
+            const entry = metricCurves[run.run_id]
+            const pts = Array.isArray(entry)
+              ? entry
+              : entry && Array.isArray(entry.points)
+                ? entry.points
+                : null
+            if (!pts) continue
+            list.push({
+              runId: run.run_id,
+              name: run.name || run.run_id,
+              color: colors.get(run.run_id) || RUN_PALETTE[0],
+              points: pts,
+              stats: entry && !Array.isArray(entry) && entry.stats ? entry.stats : null,
+            })
+          }
+          result.set(metricKey, list)
+        }
+        return result
+      })
+
       const diagnosticsList = computed(() =>
         flattenDiagnostics(
           currentCompareData.value ? currentCompareData.value.diagnostics : null,
@@ -345,6 +388,13 @@ export function createStudioView(store) {
       function isPageVisible() {
         if (typeof document === "undefined") return true
         return document.hidden !== true && document.visibilityState !== "hidden"
+      }
+
+      function clearCompareDebounce() {
+        if (compareDebounceTimer !== null) {
+          clearTimeout(compareDebounceTimer)
+          compareDebounceTimer = null
+        }
       }
 
       function clearLogTailTimer() {
@@ -395,6 +445,7 @@ export function createStudioView(store) {
           }
         }
         if (channel === "compare" || channel === "all") {
+          clearCompareDebounce()
           compareGen += 1
           if (compareController) {
             compareController.abort()
@@ -524,42 +575,9 @@ export function createStudioView(store) {
         const cachedRuns = store.getCachedRuns(source, project)
         if (!cachedRuns || !Array.isArray(cachedRuns.runs)) return false
         store.state.runs = cachedRuns.runs.slice()
-        const validIds = Array.isArray(cachedRuns.selectedRunIds)
-          ? cachedRuns.selectedRunIds.filter((id) => cachedRuns.runs.some((r) => r.run_id === id))
-          : []
-        const chosenIds =
-          validIds.length > 0 ? validIds : cachedRuns.runs.slice(0, 4).map((r) => r.run_id)
-        store.state.selectedRunIds = chosenIds
-        const nextLogId =
-          cachedRuns.logRunId && chosenIds.includes(cachedRuns.logRunId)
-            ? cachedRuns.logRunId
-            : chosenIds[0] || ""
-        logRunId.value = nextLogId
-        const cachedCompare = store.getCachedCompare(source, project, chosenIds, undefined)
-        if (cachedCompare && cachedCompare.data) {
-          store.applyCompareSnapshot(source, project, chosenIds, cachedCompare.data)
-          const avail = Array.isArray(cachedCompare.data.available_scalar_keys)
-            ? cachedCompare.data.available_scalar_keys
-            : []
-          if (avail.length > 0) {
-            selectedMetricKeys.value =
-              Array.isArray(cachedCompare.data.selected_keys) &&
-              cachedCompare.data.selected_keys.length > 0
-                ? cachedCompare.data.selected_keys.slice(0, 4)
-                : selectDefaultMetricKeys(avail, 4)
-          }
-        } else {
-          store.applyCompareSnapshot(source, project, [], null)
-        }
-        if (nextLogId) {
-          const cachedLogs = store.getCachedLogs(source, project, nextLogId, logLevel.value)
-          if (cachedLogs) {
-            logLines.value = cachedLogs.lines.slice()
-            logTotal.value = cachedLogs.totalLines
-            logState.value = cachedLogs.logState
-            logsLastRefreshedAt.value = cachedLogs.updatedAt
-          }
-        }
+        store.state.selectedRunIds = []
+        logRunId.value = ""
+        store.applyCompareSnapshot(source, project, [], null)
         return true
       }
 
@@ -573,7 +591,27 @@ export function createStudioView(store) {
         syncStudioPersistence()
       }
 
-      async function loadProjectsAndRuns(projectHint) {
+      function consumePendingRunTarget(target) {
+        if (!target || !target.project || !target.runId) return false
+        store.state.pendingRunTarget = null
+        const targetSource = target.source === "cloud" ? "cloud" : "local"
+        if (sourceFilter.value !== "auto" && sourceFilter.value !== targetSource) {
+          sourceFilter.value = "auto"
+        }
+        if (activeProjectSource.value !== targetSource || activeProject.value !== target.project) {
+          switchProjectContext(targetSource, target.project)
+        }
+        void loadRunsForProject(true, target.runId)
+        return true
+      }
+
+      async function loadProjectsAndRuns(projectHint, forceRefresh) {
+        const pending = store.state.pendingRunTarget
+        if (pending && pending.project && pending.runId) {
+          consumePendingRunTarget(pending)
+          void store.fetchProjects(sourceFilter.value).catch(() => {})
+          return
+        }
         abortChannel("projects")
         const myGen = projectsGen
         const reqEpoch = store.state.scopeEpoch
@@ -633,7 +671,7 @@ export function createStudioView(store) {
             activeProject.value = nextProject
             syncStudioPersistence()
           }
-          await loadRunsForProject()
+          await loadRunsForProject(Boolean(forceRefresh), "")
         } catch (_err) {
           // Non-abort errors recorded in store.state.error.
         } finally {
@@ -643,10 +681,25 @@ export function createStudioView(store) {
         }
       }
 
-      async function loadRunsForProject() {
+      async function loadRunsForProject(forceRefresh, targetRunId) {
         const snapSource = activeProjectSource.value
         const snapProject = activeProject.value
         if (!snapProject) return
+        const cached = !forceRefresh ? store.getCachedRuns(snapSource, snapProject) : null
+        const isFreshCache =
+          Boolean(cached && Array.isArray(cached.runs)) &&
+          Date.now() - Number(cached.updatedAt || 0) < FRESH_RUNS_CACHE_TTL_MS
+        if (isFreshCache) {
+          const runs = cached.runs.slice()
+          store.state.runs = runs
+          const nextSelected = targetRunId
+            ? runs.some((r) => r.run_id === targetRunId)
+              ? [targetRunId]
+              : []
+            : store.state.selectedRunIds.filter((id) => runs.some((r) => r.run_id === id))
+          applyRunSelectionAndSync(nextSelected, false)
+          return
+        }
         abortChannel("runs")
         const myGen = runsGen
         const reqEpoch = store.state.scopeEpoch
@@ -664,23 +717,31 @@ export function createStudioView(store) {
           ) {
             return
           }
-          const validIds = store.state.selectedRunIds.filter((id) =>
-            runs.some((r) => r.run_id === id),
-          )
-          const nextSelected =
-            validIds.length > 0 ? validIds : runs.slice(0, 4).map((r) => r.run_id)
+          const nextSelected = targetRunId
+            ? runs.some((r) => r.run_id === targetRunId)
+              ? [targetRunId]
+              : []
+            : store.state.selectedRunIds.filter((id) => runs.some((r) => r.run_id === id))
           store.state.selectedRunIds = nextSelected
-          const validMetricKeys = selectedMetricKeys.value.slice()
-          selectedMetricKeys.value = validMetricKeys
 
           const nextLogRunId = nextSelected.includes(logRunId.value)
             ? logRunId.value
             : nextSelected[0] || ""
           setActiveLogRunId(nextLogRunId)
-          store.setCachedRuns(snapSource, snapProject, runs, nextSelected, nextLogRunId)
+          store.setCachedRuns(snapSource, snapProject, runs, nextSelected, nextLogRunId, false)
           syncStudioPersistence()
 
-          const tasks = [runCompare(undefined)]
+          if (nextSelected.length === 0) {
+            abortChannel("compare")
+            abortChannel("logs")
+            clearLogTailTimer()
+            store.applyCompareSnapshot(snapSource, snapProject, [], null)
+            return
+          }
+
+          const requestedKeys =
+            selectedMetricKeys.value.length > 0 ? selectedMetricKeys.value.slice() : undefined
+          const tasks = [runCompare(requestedKeys)]
           if (activeTab.value === "diagnostics" && nextLogRunId) {
             tasks.push(loadLogs(false, false))
           } else {
@@ -862,7 +923,8 @@ export function createStudioView(store) {
         }
       }
 
-      function applyRunSelectionAndSync(nextIds) {
+      function applyRunSelectionAndSync(nextIds, debounceCompare) {
+        abortChannel("compare")
         store.state.selectedRunIds = nextIds
         const nextLogRunId = nextIds.includes(logRunId.value) ? logRunId.value : nextIds[0] || ""
         const logRunChanged = setActiveLogRunId(nextLogRunId)
@@ -872,10 +934,10 @@ export function createStudioView(store) {
           store.state.runs,
           nextIds,
           nextLogRunId,
+          true,
         )
         syncStudioPersistence()
         if (nextIds.length === 0) {
-          abortChannel("compare")
           abortChannel("logs")
           clearLogTailTimer()
           store.applyCompareSnapshot(activeProjectSource.value, activeProject.value, [], null)
@@ -883,11 +945,13 @@ export function createStudioView(store) {
           syncStudioPersistence()
           return
         }
+        const requestedKeys =
+          selectedMetricKeys.value.length > 0 ? selectedMetricKeys.value.slice() : undefined
         const cachedCompare = store.getCachedCompare(
           activeProjectSource.value,
           activeProject.value,
           nextIds,
-          undefined,
+          requestedKeys,
         )
         if (cachedCompare && cachedCompare.data) {
           store.applyCompareSnapshot(
@@ -899,7 +963,17 @@ export function createStudioView(store) {
         } else {
           store.applyCompareSnapshot(activeProjectSource.value, activeProject.value, [], null)
         }
-        void runCompare(undefined)
+        if (debounceCompare) {
+          compareDebounceTimer = setTimeout(() => {
+            compareDebounceTimer = null
+            if (viewUnmounted) return
+            const keysNow =
+              selectedMetricKeys.value.length > 0 ? selectedMetricKeys.value.slice() : undefined
+            void runCompare(keysNow)
+          }, RUN_SELECT_DEBOUNCE_MS)
+        } else {
+          void runCompare(requestedKeys)
+        }
         if (activeTab.value === "diagnostics") {
           if (logRunChanged) {
             void loadLogs(false, false)
@@ -917,15 +991,21 @@ export function createStudioView(store) {
         } else if (current.length < MAX_COMPARE_RUNS) {
           current.push(runId)
         }
-        applyRunSelectionAndSync(current)
+        applyRunSelectionAndSync(current, true)
+      }
+
+      function selectLatestRun() {
+        const first = filteredRuns.value[0] || store.state.runs[0]
+        if (!first) return
+        applyRunSelectionAndSync([first.run_id], false)
       }
 
       function selectTopRuns() {
-        applyRunSelectionAndSync(filteredRuns.value.slice(0, 4).map((r) => r.run_id))
+        applyRunSelectionAndSync(filteredRuns.value.slice(0, 4).map((r) => r.run_id), false)
       }
 
       function clearSelectedRuns() {
-        applyRunSelectionAndSync([])
+        applyRunSelectionAndSync([], false)
       }
 
       function toggleMetricKey(metricKey) {
@@ -971,32 +1051,6 @@ export function createStudioView(store) {
           id: "settings",
           section: `ext:${pkg}/swanlab-settings`,
         })
-      }
-
-      function seriesForMetric(metricKey) {
-        const curves =
-          currentCompareData.value && currentCompareData.value.curves
-            ? currentCompareData.value.curves[metricKey]
-            : null
-        if (!curves || typeof curves !== "object") return []
-        const list = []
-        for (const run of comparedRuns.value) {
-          const entry = curves[run.run_id]
-          const pts = Array.isArray(entry)
-            ? entry
-            : entry && Array.isArray(entry.points)
-              ? entry.points
-              : null
-          if (!pts) continue
-          list.push({
-            runId: run.run_id,
-            name: run.name || run.run_id,
-            color: runColorMap.value.get(run.run_id) || RUN_PALETTE[0],
-            points: pts,
-            stats: entry && !Array.isArray(entry) && entry.stats ? entry.stats : null,
-          })
-        }
-        return list
       }
 
       function onVisibilityChange() {
@@ -1064,6 +1118,14 @@ export function createStudioView(store) {
           scheduleLogTailPoll()
         }
       })
+
+      watch(
+        () => store.state.pendingRunTarget,
+        (target) => {
+          if (!target || viewUnmounted) return
+          consumePendingRunTarget(target)
+        },
+      )
 
       watch(
         () => store.state.scopeEpoch,
@@ -1171,7 +1233,7 @@ export function createStudioView(store) {
               h(MetricChart, {
                 key: k,
                 metricKey: k,
-                seriesList: seriesForMetric(k),
+                seriesList: seriesByMetric.value.get(k) || [],
                 smoothing: smoothing.value,
                 logY: logY.value,
                 stepLabel: tr("curves.step", {}),
@@ -1492,7 +1554,7 @@ export function createStudioView(store) {
                     const nextSource = found ? resolveProjectSource(found) : parsed.source || "local"
                     const nextProject = found ? resolveProjectKey(found) : parsed.projectKey
                     switchProjectContext(nextSource, nextProject)
-                    void loadRunsForProject()
+                    void loadRunsForProject(false, "")
                   },
                 },
                 store.state.projects.length === 0
@@ -1543,7 +1605,7 @@ export function createStudioView(store) {
                   class: "ksl-btn ksl-btn--sm",
                   disabled: store.state.loadingProjects || store.state.loadingRuns,
                   "data-testid": "ksl-refresh-btn",
-                  onClick: () => void loadProjectsAndRuns(activeProject.value),
+                  onClick: () => void loadProjectsAndRuns(activeProject.value, true),
                 },
                 [iconRefresh(), h("span", null, tr("studio.refresh", {}))],
               ),
@@ -1667,7 +1729,7 @@ export function createStudioView(store) {
                                 },
                                 formatRunState(run.state),
                               ),
-                              h("span", { class: "ksl-mono" }, `Step ${run.latest_step ?? 0}`),
+                              h("span", { class: "ksl-mono" }, `Step ${formatRunStep(run.latest_step)}`),
                             ]),
                           ]),
                         ],
@@ -1729,7 +1791,40 @@ export function createStudioView(store) {
               ]),
 
               store.state.selectedRunIds.length === 0
-                ? h("div", { class: "ksl-empty-panel", "data-testid": "ksl-select-prompt" }, tr("studio.selectRunsPrompt", {}))
+                ? h("div", { class: "ksl-empty-panel", "data-testid": "ksl-select-prompt" }, [
+                    h("div", null, tr("studio.selectRunsPrompt", {})),
+                    store.state.runs.length > 0
+                      ? h(
+                          "div",
+                          {
+                            class: "ksl-sidebar-actions",
+                            style: { justifyContent: "center", marginTop: "12px" },
+                          },
+                          [
+                            h(
+                              "button",
+                              {
+                                type: "button",
+                                class: "ksl-btn ksl-btn--sm ksl-btn--primary",
+                                "data-testid": "ksl-empty-select-latest",
+                                onClick: selectLatestRun,
+                              },
+                              tr("studio.runsSelectLatest", {}),
+                            ),
+                            h(
+                              "button",
+                              {
+                                type: "button",
+                                class: "ksl-btn ksl-btn--sm",
+                                "data-testid": "ksl-empty-select-top4",
+                                onClick: selectTopRuns,
+                              },
+                              tr("studio.runsSelectTop", {}),
+                            ),
+                          ],
+                        )
+                      : null,
+                  ])
                 : activeTab.value === "curves"
                   ? renderCurvesTab()
                   : activeTab.value === "samples"

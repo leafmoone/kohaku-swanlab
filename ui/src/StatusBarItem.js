@@ -16,6 +16,7 @@ import {
   formatCompactSwanLabDockBadge,
   formatMetricValue,
   formatRunState,
+  formatRunStep,
   resolveRunBadgeTone,
 } from "./utils.js"
 
@@ -327,7 +328,11 @@ function createQuickMonitorState(store) {
                       "data-testid": `ksl-recent-${run.run_id}`,
                       onClick: () => {
                         open.value = false
-                        store.openStudio()
+                        if (run && run.project && run.run_id && typeof store.openStudioForRun === "function") {
+                          store.openStudioForRun(run.source === "cloud" ? "cloud" : "local", run.project, run.run_id)
+                        } else {
+                          store.openStudio()
+                        }
                       },
                     },
                     [
@@ -349,7 +354,7 @@ function createQuickMonitorState(store) {
                           h(
                             "span",
                             null,
-                            `${run.project || "-"} · ${tr("status.stepLabel", { step: run.latest_step ?? 0 })}`,
+                            `${run.project || "-"} · ${tr("status.stepLabel", { step: formatRunStep(run.latest_step) })}`,
                           ),
                           run.primary_metric_key
                             ? h(

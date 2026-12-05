@@ -17,7 +17,7 @@ from .cache import DEADLINE, REQUEST, offload, remaining, trace
 from .local_reader import local_media
 from .media_response import SampleFileResponse
 from .models import MEDIA_TYPES, media_kind
-from .service import Service, run_json
+from .service import Service, run_json, run_list_json
 from .settings import Scope, SwanLabError
 
 
@@ -153,12 +153,16 @@ def runs(
     source: Source,
     project: Identifier,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    view: Literal["full", "list"] = "full",
 ) -> dict:
     try:
+        project_run = run_list_json if view == "list" else run_json
         return service.json(
             {
                 "project": project,
-                "runs": [run_json(run) for run in service.runs(source, project, limit)],
+                "runs": [
+                    project_run(run) for run in service.runs(source, project, limit)
+                ],
             }
         )
     except SwanLabError as exc:

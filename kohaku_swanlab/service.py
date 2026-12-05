@@ -19,7 +19,7 @@ from .analysis import (
 from .cache import DEADLINE, Cache, parallel, trace
 from .cloud_client import CloudClient, scalar_metric_keys
 from .local_reader import detail, local_media, local_runs, sample_link
-from .models import Run, Sample, clean, obj
+from .models import Run, Sample, clean, integer, obj, run_state
 from .settings import (
     Scope,
     Settings,
@@ -158,23 +158,41 @@ class Service:
             )
         with self.cloud() as cloud:
             project_id, rows = cloud.run_refs(project, limit)
-            summaries = cloud.summaries(project_id, rows) if overview else {}
+            chunks = (rows[i : i + 10] for i in range(0, len(rows), 10))
+            summaries = {
+                rid: summary
+                for batch in parallel(lambda c: cloud.summaries(project_id, c), chunks)
+                for rid, summary in batch.items()
+            }
             described = [
                 (row, obj(summaries.get(cloud.run_id(row))) or obj(row.get("summary")))
                 for row in rows
                 if cloud.run_id(row)
             ]
-            primary = (
-                cloud.batch_primary_series(
-                    project_id,
-                    [
-                        (row, key)
-                        for row, summary in described
-                        if (key := primary_key(scalar_metric_keys(summary)))
-                    ],
-                )
-                if overview
-                else {}
+            pairs = []
+            for row, summary in described:
+                if overview:
+                    key = primary_key(scalar_metric_keys(summary))
+                elif (
+                    summary
+                    and run_state(row.get("state", row.get("status"))) == "running"
+                    and not (row.get("finishedAt") or row.get("finished_at"))
+                ):
+                    # A slow-logging loss curve is not necessarily the latest heartbeat.
+                    key = max(
+                        summary,
+                        key=lambda k: (
+                            -1
+                            if (step := integer(obj(summary[k]).get("step"))) is None
+                            else step
+                        ),
+                    )
+                else:
+                    continue
+                if key:
+                    pairs.append((row, key))
+            primary = cloud.batch_primary_series(
+                project_id, pairs, num=120 if overview else 2
             )
             return tuple(
                 cloud.to_run(
@@ -239,16 +257,24 @@ class Service:
                 rows = parallel(
                     lambda rid: cloud.run_at(path, rid), dict.fromkeys(run_ids)
                 )
-                scalar, media = parallel(
-                    lambda kind: cloud.inventory(pid, rows, kind), ["scalar", "media"]
+                scalar, media, summaries = parallel(
+                    lambda kind: (
+                        cloud.summaries(pid, rows)
+                        if kind == "summaries"
+                        else cloud.inventory(pid, rows, kind)
+                    ),
+                    ["scalar", "media", "summaries"],
                 )
-                scalar = scalar_metric_keys(
-                    set(scalar).union(*(obj(row.get("summary")).keys() for row in rows))
-                )
+                summaries = {
+                    cloud.run_id(r): obj(r.get("summary"))
+                    | obj(summaries.get(cloud.run_id(r)))
+                    for r in rows
+                }
+                scalar = scalar_metric_keys(set(scalar).union(*summaries.values()))
                 wanted = (
                     [k for k in dict.fromkeys(keys) if k in scalar]
                     if keys is not None
-                    else sorted(scalar, key=lambda k: (k != primary_key(scalar), k))[:6]
+                    else _default_keys(scalar)
                 )
                 series = cloud.batch_primary_series(
                     pid, [(r, k) for r in rows for k in wanted], num=1500
@@ -257,13 +283,13 @@ class Service:
                     cloud.to_run(
                         project,
                         r,
-                        obj(r.get("summary")),
+                        summaries[cloud.run_id(r)],
                         dict.fromkeys(scalar, ()) | series.get(cloud.run_id(r), {}),
                         {k: {} for k in media},
                     )
                     for r in rows
                 ]
-                return comparison(runs, keys, max_points, x_axis)
+                return comparison(runs, wanted, max_points, x_axis)
         finally:
             DEADLINE.reset(token)
 
@@ -530,14 +556,12 @@ def _duration(run):
     return max(0, end - start) if start is not None and end is not None else None
 
 
-def run_json(run: Run) -> dict:
+def run_list_json(run: Run) -> dict:
     diag = _diagnostic(run)
     return {
         "id": run.run_id,
         "source": "local" if run.directory else "cloud",
         "project": run.project,
-        "createdAt": run.created_at,
-        "finishedAt": run.finished_at,
         "duration": _duration(run),
         "run_id": run.run_id,
         "name": run.name,
@@ -546,14 +570,26 @@ def run_json(run: Run) -> dict:
         "finished_at": run.finished_at,
         "updated_at": run.updated_at,
         "latest_step": run.latest_step,
+        "alert_level": diag["level"],
+        "alert_reasons": [finding["detail"] for finding in diag["findings"]],
+    }
+
+
+def run_json(run: Run) -> dict:
+    return run_list_json(run) | {
+        "createdAt": run.created_at,
+        "finishedAt": run.finished_at,
         "config": run.config,
         "metadata": run.metadata,
         "summary": run.summary,
         "media_keys": sorted(run.media),
         "scalar_keys": sorted(run.series),
-        "alert_level": diag["level"],
-        "alert_reasons": [finding["detail"] for finding in diag["findings"]],
     }
+
+
+def _default_keys(keys: list[str]) -> list[str]:
+    lead = primary_key(keys)
+    return sorted(keys, key=lambda k: (k != lead, k))[:4]
 
 
 def comparison(
@@ -564,10 +600,7 @@ def comparison(
     selected = (
         list(dict.fromkeys(key for key in keys if key in available_scalar))
         if keys is not None
-        else sorted(
-            available_scalar,
-            key=lambda key: (key != primary_key(available_scalar), key),
-        )[:6]
+        else _default_keys(available_scalar)
     )
     diagnostics = {run.run_id: _diagnostic(run) for run in runs}
     config = config_diff({run.run_id: run.config for run in runs})
@@ -593,6 +626,7 @@ def comparison(
             "run_id": run.run_id,
             "name": run.name,
             "state": run.state,
+            "summary": run.summary,
             "color": COLORS[i % len(COLORS)],
         }
         for i, run in enumerate(runs)

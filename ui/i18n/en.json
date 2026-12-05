@@ -28,6 +28,7 @@
   "studio.runsHeader": "Experiments",
   "studio.runsSearchPlaceholder": "Filter runs...",
   "studio.runsSelected": "{count} selected (max {max})",
+  "studio.runsSelectLatest": "Latest 1",
   "studio.runsSelectTop": "Top 4",
   "studio.runsClear": "Clear",
   "studio.runsEmpty": "No runs in this project.",

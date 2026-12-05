@@ -28,6 +28,7 @@
   "studio.runsHeader": "實驗列表",
   "studio.runsSearchPlaceholder": "篩選實驗名稱或 ID...",
   "studio.runsSelected": "已選 {count} 個（最多 {max} 個）",
+  "studio.runsSelectLatest": "選最新 1 個",
   "studio.runsSelectTop": "選前 4 個",
   "studio.runsClear": "清空",
   "studio.runsEmpty": "目前專案下暫無實驗。",

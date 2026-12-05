@@ -201,7 +201,8 @@ class PackageUI(UIOwnerMixin):
 
     def _start(self, scope, role, key, slot, service=None):
         if slot.task is None or slot.task.done():
-            slot.snapshot = slot.snapshot | {"overviewState": "loading"}
+            if slot.snapshot["overviewUpdatedAt"] is None:
+                slot.snapshot = slot.snapshot | {"overviewState": "loading"}
             slot.task = asyncio.create_task(
                 self._refresh(scope, role, key, slot, service)
             )
@@ -325,6 +326,12 @@ class PackageUI(UIOwnerMixin):
                 self._start(scope, role, key, slot, service)
                 return slot.snapshot
             if action == "refresh_overview":
+                if (
+                    not args.get("force", True)
+                    and time.monotonic() < slot.until
+                    and slot.snapshot["overviewState"] == "ready"
+                ):
+                    return slot.snapshot
                 namespace = slot.namespace
                 task = self._start(scope, role, key, slot)
                 published = await asyncio.shield(task)

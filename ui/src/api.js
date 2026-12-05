@@ -3,7 +3,7 @@
  * Combines PackageUI owner state with REST endpoints under /api/ext/kohaku-swanlab.
  */
 
-import { reactive, watch } from "vue"
+import { markRaw, reactive, watch } from "vue"
 import { openTab } from "@kohakuterrarium/ui-sdk"
 
 import { extractApiError, isAbortError, makeCompositeProjectKey } from "./utils.js"
@@ -98,6 +98,31 @@ function setBoundedMapEntry(map, key, value) {
  * Create and register the singleton SwanLab store bound to a KT extension context.
  */
 export function createSwanLabStore(kt) {
+  function settingsShallowEqual(a, b) {
+    if (!a || !b) return false
+    if (
+      a.default_source !== b.default_source ||
+      a.api_host !== b.api_host ||
+      a.web_host !== b.web_host ||
+      a.has_api_key !== b.has_api_key ||
+      a.api_key_masked !== b.api_key_masked ||
+      a.api_key_source !== b.api_key_source ||
+      a.cloud_username !== b.cloud_username ||
+      a.active_source !== b.active_source ||
+      a.active_project !== b.active_project ||
+      a.poll_interval_sec !== b.poll_interval_sec
+    ) {
+      return false
+    }
+    const ra = Array.isArray(a.local_roots) ? a.local_roots : []
+    const rb = Array.isArray(b.local_roots) ? b.local_roots : []
+    if (ra.length !== rb.length) return false
+    for (let i = 0; i < ra.length; i += 1) {
+      if (ra[i] !== rb[i]) return false
+    }
+    return true
+  }
+
   const state = reactive({
     settings: normalizeSettings(DEFAULT_SETTINGS),
     overview: normalizeOverview(DEFAULT_OVERVIEW),
@@ -110,6 +135,7 @@ export function createSwanLabStore(kt) {
     selectedRunIds: [],
     compareData: null,
     compareMeta: null,
+    pendingRunTarget: null,
     loadingProjects: false,
     loadingRuns: false,
     loadingCompare: false,
@@ -346,7 +372,9 @@ export function createSwanLabStore(kt) {
       if (!nextPending) {
         hasSettledSettings = true
       }
-      state.settings = normalizedNextSettings
+      if (!settingsShallowEqual(state.settings, normalizedNextSettings)) {
+        state.settings = normalizedNextSettings
+      }
     }
 
     state.settingsPending = nextPending
@@ -468,7 +496,7 @@ export function createSwanLabStore(kt) {
     return result
   }
 
-  async function runSingleOverviewRefresh(surfaceErrors) {
+  async function runSingleOverviewRefresh(surfaceErrors, force) {
     if (inFlightOverview && liveOwners.has(inFlightOverview.owner)) {
       return inFlightOverview.promise
     }
@@ -481,11 +509,13 @@ export function createSwanLabStore(kt) {
     if (surfaceErrors) {
       state.error = ""
     }
-    state.overviewState = "loading"
+    if (surfaceErrors || !state.overviewUpdatedAt) {
+      state.overviewState = "loading"
+    }
     let holder = null
     const promise = (async () => {
       try {
-        const res = await owner.call("refresh_overview", {})
+        const res = await owner.call("refresh_overview", { force: Boolean(force) })
         if (disposed || !liveOwners.has(owner)) {
           throw createAbortError("Stale owner bridge result ignored for action: refresh_overview")
         }
@@ -517,7 +547,7 @@ export function createSwanLabStore(kt) {
   }
 
   async function refreshOverview() {
-    return runSingleOverviewRefresh(true)
+    return runSingleOverviewRefresh(true, true)
   }
 
   async function saveSettings(payload) {
@@ -548,7 +578,7 @@ export function createSwanLabStore(kt) {
   }
 
   function applyCompareSnapshot(source, project, runIds, data) {
-    const normalized = data && typeof data === "object" ? data : null
+    const normalized = data && typeof data === "object" ? markRaw(data) : null
     state.compareData = normalized
     state.compareMeta = normalized
       ? {
@@ -583,14 +613,15 @@ export function createSwanLabStore(kt) {
     return key ? runsCache.get(key) || null : null
   }
 
-  function setCachedRuns(source, project, runs, selectedRunIds, logRunId) {
+  function setCachedRuns(source, project, runs, selectedRunIds, logRunId, preserveTimestamp) {
     const key = makeCompositeProjectKey(source, project)
     if (!key) return
+    const existing = preserveTimestamp ? runsCache.get(key) : null
     setBoundedMapEntry(runsCache, key, {
       runs: Array.isArray(runs) ? runs.slice() : [],
       selectedRunIds: Array.isArray(selectedRunIds) ? selectedRunIds.slice() : [],
       logRunId: typeof logRunId === "string" ? logRunId : "",
-      updatedAt: Date.now(),
+      updatedAt: existing && existing.updatedAt ? existing.updatedAt : Date.now(),
     })
   }
 
@@ -688,7 +719,7 @@ export function createSwanLabStore(kt) {
     state.loadingRuns = true
     state.error = ""
     try {
-      const data = await apiGet("/runs", { source, project, limit }, signal)
+      const data = await apiGet("/runs", { source, project, limit, view: "list" }, signal)
       if (disposed || reqEpoch !== clientScopeEpoch || myGen !== runsGen || (signal && signal.aborted)) {
         throw createAbortError("Stale runs response discarded")
       }
@@ -794,6 +825,26 @@ export function createSwanLabStore(kt) {
   }
 
   function openStudio() {
+    state.pendingRunTarget = null
+    if (kt && typeof kt.openTab === "function") {
+      kt.openTab("swanlab-studio")
+      return
+    }
+    const pkg = kt && kt.package ? String(kt.package) : "kohaku-swanlab"
+    openTab(`${pkg}/swanlab-studio`)
+  }
+
+  function openStudioForRun(source, project, runId) {
+    const cleanProject = typeof project === "string" ? project.trim() : ""
+    const cleanRunId = typeof runId === "string" ? runId.trim() : ""
+    state.pendingRunTarget =
+      cleanProject && cleanRunId
+        ? {
+            source: source === "cloud" ? "cloud" : "local",
+            project: cleanProject,
+            runId: cleanRunId,
+          }
+        : null
     if (kt && typeof kt.openTab === "function") {
       kt.openTab("swanlab-studio")
       return
@@ -819,7 +870,7 @@ export function createSwanLabStore(kt) {
       if (disposed || !state.autoPoll) return
       if (typeof document !== "undefined" && document.hidden === true) return
       if (pickLiveOwner() && !inFlightOverview) {
-        void runSingleOverviewRefresh(false).catch(() => {})
+        void runSingleOverviewRefresh(false, false).catch(() => {})
       }
       schedulePoll()
     }, sec * 1000)
@@ -904,6 +955,7 @@ export function createSwanLabStore(kt) {
     fetchSamples,
     fetchLogs,
     openStudio,
+    openStudioForRun,
     setAutoPoll,
     schedulePoll,
     dispose,
