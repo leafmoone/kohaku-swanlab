@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import time
 from collections import OrderedDict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from itertools import count
 from uuid import uuid4
 
@@ -23,6 +23,7 @@ from .settings import (
     Settings,
     SwanLabError,
     host_value,
+    identity_for,
     key_value,
     known_public,
     public_scope,
@@ -75,12 +76,10 @@ def _test(service: Service, args: dict, state: dict) -> dict:
     key = override or (service.key if host == settings.api_host else "")
     username, ok = "", False
     try:
-        with CloudClient(
-            host, key, scope.scope_key, era=settings.credential_era
-        ) as cloud:
-            username = cloud.session(
-                force=True, remember=(key == service.key and host == settings.api_host)
-            ).username
+        saved = key == service.key and host == settings.api_host
+        identity = service.identity if saved else identity_for(replace(settings, api_host=host), key)
+        with CloudClient(identity, key, scope.scope_key, None) as cloud:
+            username = cloud.session(force=True, remember=saved).username
         ok, message = True, "Connected to SwanLab."
     except SwanLabError as exc:
         message = str(exc)
@@ -301,7 +300,7 @@ class PackageUI(UIOwnerMixin):
 
                 def persist():
                     check_save()
-                    return Service(
+                    return Service.from_settings(
                         scope, save_settings(scope, args, before_commit=check_save)
                     )
 

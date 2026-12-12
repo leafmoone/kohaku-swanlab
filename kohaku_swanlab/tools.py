@@ -17,7 +17,7 @@ from kohakuterrarium.terrarium.channels.channels import TERRARIUM_ENGINE_KEY
 from .analysis import config_diff
 from .cache import offload
 from .service import Service, run_json
-from .settings import Scope, SwanLabError, allowed_roots, load_settings
+from .settings import API_DOMAIN, Scope, SwanLabError, allowed_roots, load_settings
 
 LOG = logging.getLogger(__name__)
 QUERY = ("projects", "runs", "run_detail", "compare_configs", "tail_logs")
@@ -208,7 +208,7 @@ def _bound(args: dict, field: str, default: int, low: int, high: int) -> int:
 
 
 class SwanLabQuery(_Reader):
-    network_hosts: tuple[str, ...] = ("api.swanlab.cn",)
+    network_hosts: tuple[str, ...] = (API_DOMAIN,)
     _name = "swanlab_query"
     _description = "Read SwanLab runs, configs and logs."
     actions = QUERY
@@ -216,7 +216,7 @@ class SwanLabQuery(_Reader):
 
 
 class SwanLabMetrics(_Reader):
-    network_hosts: tuple[str, ...] = ("api.swanlab.cn",)
+    network_hosts: tuple[str, ...] = (API_DOMAIN,)
     _name = "swanlab_metrics"
     _description = "Read SwanLab curves, diagnostics and samples."
     actions = METRICS

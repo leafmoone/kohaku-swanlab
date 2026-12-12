@@ -108,6 +108,12 @@ function createQuickMonitorState(store) {
 
   const pillText = computed(() => {
     if (summary.value.headline) return summary.value.headline
+    if (summary.value.crashed_count === null && summary.value.recent_crashed_count > 0) {
+      return tr("status.recentCrashes", {
+        count: summary.value.recent_crashed_count,
+        size: summary.value.recent_sample_size,
+      })
+    }
     if (summary.value.crashed_count > 0) {
       return tr("status.crashed", { count: summary.value.crashed_count })
     }
@@ -227,7 +233,7 @@ function createQuickMonitorState(store) {
             {
               class: [
                 "ksl-dock-count",
-                summary.value.crashed_count > 0 ? "ksl-dock-count--danger" : "",
+                (summary.value.crashed_count ?? summary.value.recent_crashed_count) > 0 ? "ksl-dock-count--danger" : "",
               ],
             },
             dockBadgeText.value,

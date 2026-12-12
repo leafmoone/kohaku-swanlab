@@ -10,7 +10,7 @@ import { extractApiError, isAbortError, makeCompositeProjectKey } from "./utils.
 
 const MAX_SWR_ENTRIES = 80
 
-const DEFAULT_SETTINGS = Object.freeze({
+export const DEFAULT_SETTINGS = Object.freeze({
   default_source: "local",
   api_host: "https://api.swanlab.cn",
   web_host: "https://swanlab.cn",
@@ -96,7 +96,9 @@ function normalizeOverview(raw) {
     recent_runs: Array.isArray(src.recent_runs) ? src.recent_runs : [],
     status_summary: {
       running_count: Number(summary.running_count) || 0,
-      crashed_count: Number(summary.crashed_count) || 0,
+      crashed_count: summary.crashed_count === null ? null : Number(summary.crashed_count) || 0,
+      recent_crashed_count: Number(summary.recent_crashed_count) || 0,
+      recent_sample_size: Number(summary.recent_sample_size) || 0,
       alert_level:
         summary.alert_level === "danger" || summary.alert_level === "warn" ? summary.alert_level : "ok",
       headline: typeof summary.headline === "string" ? summary.headline : "",
@@ -261,29 +263,6 @@ export function createSwanLabStore(kt) {
     return `/api/ext/${encodeURIComponent(pkg)}`
   }
 
-  async function parseHttpError(resp) {
-    const rawText = await resp.text()
-    let data = null
-    let detail = rawText
-    try {
-      const parsed = JSON.parse(rawText)
-      if (parsed && typeof parsed === "object") {
-        data = parsed
-        if (typeof parsed.detail === "string" && parsed.detail.trim()) {
-          detail = parsed.detail.trim()
-        } else if (typeof parsed.message === "string" && parsed.message.trim()) {
-          detail = parsed.message.trim()
-        }
-      }
-    } catch (_err) {
-      // Plain text error body.
-    }
-    const err = new Error(detail || `HTTP ${resp.status}`)
-    err.status = resp.status
-    err.response = { status: resp.status, data }
-    return err
-  }
-
   function createLinkedRequestController(externalSignal) {
     if (externalSignal && externalSignal.aborted) {
       throw createAbortError("Request aborted before send")
@@ -306,46 +285,20 @@ export function createSwanLabStore(kt) {
   async function apiGet(path, params, externalSignal) {
     const linked = createLinkedRequestController(externalSignal)
     try {
-      if (kt && kt.api && typeof kt.api.get === "function") {
-        const resp = await kt.api.get(path, { params, signal: linked.signal })
-        if (linked.signal.aborted) throw createAbortError("Request aborted")
-        return resp && resp.data !== undefined ? resp.data : resp
-      }
-      const qs = new URLSearchParams()
-      if (params && typeof params === "object") {
-        for (const [k, v] of Object.entries(params)) {
-          if (v !== undefined && v !== null && v !== "") qs.set(k, String(v))
-        }
-      }
-      const suffix = qs.toString() ? `?${qs.toString()}` : ""
-      const resp = await fetch(`${apiBase()}${path}${suffix}`, {
-        credentials: "same-origin",
-        signal: linked.signal,
-      })
-      if (!resp.ok) throw await parseHttpError(resp)
-      return resp.json()
+      const { data } = await kt.api.get(path, { params, signal: linked.signal })
+      if (linked.signal.aborted) throw createAbortError("Request aborted")
+      return data
     } finally {
       linked.cleanup()
     }
   }
 
-  async function apiPost(path, body, externalSignal) {
+  async function postComparison(path, body, responseType, externalSignal) {
     const linked = createLinkedRequestController(externalSignal)
     try {
-      if (kt && kt.api && typeof kt.api.post === "function") {
-        const resp = await kt.api.post(path, body, { signal: linked.signal })
-        if (linked.signal.aborted) throw createAbortError("Request aborted")
-        return resp && resp.data !== undefined ? resp.data : resp
-      }
-      const resp = await fetch(`${apiBase()}${path}`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-        credentials: "same-origin",
-        signal: linked.signal,
-      })
-      if (!resp.ok) throw await parseHttpError(resp)
-      return resp.json()
+      const { data } = await kt.api.post(path, body, { signal: linked.signal, responseType })
+      if (linked.signal.aborted) throw createAbortError("Request aborted")
+      return data
     } finally {
       linked.cleanup()
     }
@@ -764,6 +717,15 @@ export function createSwanLabStore(kt) {
     }
   }
 
+  function comparisonBody(source, project, runIds, keys, maxPoints, xAxis) {
+    return { source, project, run_ids: runIds, keys, max_points: maxPoints, x_axis: xAxis }
+  }
+
+  function exportCompareCsv(source, project, runIds, keys, maxPoints, xAxis, signal) {
+    const body = comparisonBody(source, project, runIds, keys, maxPoints, xAxis)
+    return postComparison("/compare/export.csv", body, "blob", signal)
+  }
+
   async function fetchCompare(source, project, runIds, keys, maxPoints, xAxis, signal) {
     const reqEpoch = clientScopeEpoch
     const myGen = ++compareGen
@@ -775,15 +737,8 @@ export function createSwanLabStore(kt) {
     state.loadingCompare = true
     state.error = ""
     try {
-      const body = {
-        source,
-        project,
-        run_ids: runIds,
-        keys,
-        max_points: maxPoints,
-        x_axis: xAxis,
-      }
-      const data = await apiPost("/compare", body, signal)
+      const body = comparisonBody(source, project, runIds, keys, maxPoints, xAxis)
+      const data = await postComparison("/compare", body, "json", signal)
       if (disposed || reqEpoch !== clientScopeEpoch || myGen !== compareGen || (signal && signal.aborted)) {
         throw createAbortError("Stale compare response discarded")
       }
@@ -978,6 +933,7 @@ export function createSwanLabStore(kt) {
     fetchProjects,
     fetchRuns,
     fetchCompare,
+    exportCompareCsv,
     fetchSamples,
     fetchLogs,
     openStudio,
@@ -989,13 +945,6 @@ export function createSwanLabStore(kt) {
   }
   sharedStore = instance
   return instance
-}
-
-/**
- * Retrieve the currently mounted singleton store instance (or null after dispose).
- */
-export function getSwanLabStore() {
-  return sharedStore
 }
 
 /**

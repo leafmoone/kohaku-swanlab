@@ -9,11 +9,13 @@ from hashlib import sha256
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from threading import Lock
+from typing import NamedTuple
 from urllib.parse import urlsplit
 
 from kohakuterrarium.utils.config_dir import config_dir
 
-API_HOST = "https://api.swanlab.cn"
+API_DOMAIN = "api.swanlab.cn"
+API_HOST = f"https://{API_DOMAIN}"
 WEB_HOST = "https://swanlab.cn"
 _LOCK = Lock()
 _PUBLIC_LOCK = Lock()
@@ -37,8 +39,16 @@ def known_public(scope):
         return _PUBLIC.get(public_scope(scope))
 
 
-def identity_for(settings, key):
-    return (
+class Identity(NamedTuple):
+    era: int
+    host: str
+    source: str
+    project: str
+    key_digest: bytes
+
+
+def identity_for(settings: Settings, key: str) -> Identity:
+    return Identity(
         settings.credential_era,
         settings.api_host,
         settings.active_source,
@@ -47,10 +57,9 @@ def identity_for(settings, key):
     )
 
 
-def remember_public(scope, settings, key, source):
+def remember_public(scope: Scope, settings: Settings, key: str, source: str, identity: Identity) -> None:
     from .models import clean, obj
 
-    identity = identity_for(settings, key)
     slot = public_scope(scope)
     if settings.credential_era < slot[-1]:
         return
@@ -284,8 +293,6 @@ def save_settings(scope: Scope, payload: dict, *, before_commit=None) -> Setting
         _GENERATIONS[scope.scope_key, os.environ.get("KT_CONFIG_DIR")] = (
             settings.credential_era
         )
-        key, source = credentials(settings, scope)
-        remember_public(scope, settings, key, source)
         return settings
 
 

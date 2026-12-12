@@ -7,7 +7,6 @@ import time
 from collections.abc import Iterable, Iterator
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from hashlib import sha256
 from pathlib import PurePosixPath
 from threading import Lock
 from typing import Self
@@ -32,7 +31,7 @@ from .models import (
     run_state,
     timestamp,
 )
-from .settings import SwanLabError
+from .settings import Identity, SwanLabError
 
 
 @dataclass(frozen=True, slots=True)
@@ -142,23 +141,21 @@ def _http_url(value) -> str:
 class CloudClient:
     def __init__(
         self,
-        host: str,
+        identity: Identity,
         key: str,
         scope_key: str,
-        transport: httpx.BaseTransport | None = None,
-        *,
-        era: int = 0,
+        transport: httpx.BaseTransport | None,
     ):
         self._key = key
         self._cache_key = (
             scope_key,
-            host,
-            era,
-            sha256(key.encode()).digest(),
+            identity.host,
+            identity.era,
+            identity.key_digest,
             "cloud",
             transport,
         )
-        self._host = host
+        self._host = identity.host
         self._transport = transport
 
     def __enter__(self) -> Self:

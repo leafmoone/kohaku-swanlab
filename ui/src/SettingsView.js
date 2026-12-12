@@ -14,6 +14,7 @@ import {
   useOwner,
 } from "@kohakuterrarium/ui-sdk"
 
+import { DEFAULT_SETTINGS } from "./api.js"
 import { translateSwanLabText } from "./i18n.js"
 import { clampNumber, extractApiError } from "./utils.js"
 
@@ -32,8 +33,8 @@ export function createSettingsView(store) {
       const tr = (key, params) => translateSwanLabText(locale.value, key, params)
 
       const apiKeyDraft = ref("")
-      const apiHostDraft = ref("https://api.swanlab.cn")
-      const webHostDraft = ref("https://swanlab.cn")
+      const apiHostDraft = ref(DEFAULT_SETTINGS.api_host)
+      const webHostDraft = ref(DEFAULT_SETTINGS.web_host)
       const defaultSourceDraft = ref("local")
       const localRootsDraft = ref([])
       const newRootDraft = ref("")
@@ -44,8 +45,8 @@ export function createSettingsView(store) {
 
       function syncDraftsFromSettings(s) {
         if (!s || typeof s !== "object") return
-        apiHostDraft.value = s.api_host || "https://api.swanlab.cn"
-        webHostDraft.value = s.web_host || "https://swanlab.cn"
+        apiHostDraft.value = s.api_host || DEFAULT_SETTINGS.api_host
+        webHostDraft.value = s.web_host || DEFAULT_SETTINGS.web_host
         defaultSourceDraft.value = s.default_source === "cloud" ? "cloud" : "local"
         localRootsDraft.value = Array.isArray(s.local_roots) ? s.local_roots.slice() : []
         pollIntervalDraft.value = clampNumber(s.poll_interval_sec, 5, 120, 15)
@@ -95,8 +96,8 @@ export function createSettingsView(store) {
         busy.value = true
         try {
           const payload = {
-            api_host: apiHostDraft.value.trim() || "https://api.swanlab.cn",
-            web_host: webHostDraft.value.trim() || "https://swanlab.cn",
+            api_host: apiHostDraft.value.trim() || DEFAULT_SETTINGS.api_host,
+            web_host: webHostDraft.value.trim() || DEFAULT_SETTINGS.web_host,
             default_source: defaultSourceDraft.value,
             local_roots: localRootsDraft.value,
             poll_interval_sec: clampNumber(pollIntervalDraft.value, 5, 120, 15),
@@ -121,10 +122,10 @@ export function createSettingsView(store) {
         busy.value = true
         testStatus.value = null
         try {
-          const cleanHost = apiHostDraft.value.trim() || "https://api.swanlab.cn"
+          const cleanHost = apiHostDraft.value.trim() || DEFAULT_SETTINGS.api_host
           const savePayload = {
             api_host: cleanHost,
-            web_host: webHostDraft.value.trim() || "https://swanlab.cn",
+            web_host: webHostDraft.value.trim() || DEFAULT_SETTINGS.web_host,
             default_source: defaultSourceDraft.value,
             local_roots: localRootsDraft.value,
             poll_interval_sec: clampNumber(pollIntervalDraft.value, 5, 120, 15),

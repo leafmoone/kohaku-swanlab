@@ -505,8 +505,7 @@
 }
 
 .ksl-studio input[type="checkbox"],
-.ksl-run-item input[type="checkbox"],
-.ksl-checkbox-label input[type="checkbox"] {
+.ksl-run-item input[type="checkbox"] {
   width: 15px !important;
   height: 15px !important;
   min-width: 15px;
@@ -519,11 +518,9 @@
   accent-color: var(--ksl-accent);
 }
 
-.ksl-checkbox-label {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  width: auto;
+.ksl-run-item[aria-disabled="true"] {
+  cursor: not-allowed;
+  opacity: 0.65;
 }
 
 .ksl-run-item:hover {

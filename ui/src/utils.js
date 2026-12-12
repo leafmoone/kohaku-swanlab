@@ -261,7 +261,7 @@ export function resolveRunBadgeTone(rawAlertLevel, rawState) {
  */
 export function formatCompactSwanLabDockBadge(summary) {
   if (!summary || typeof summary !== "object") return ""
-  const crashed = Number(summary.crashed_count) || 0
+  const crashed = Number(summary.crashed_count ?? summary.recent_crashed_count) || 0
   const running = Number(summary.running_count) || 0
   if (crashed > 0) return `!${crashed}`
   if (running > 0) return String(running)
@@ -511,8 +511,11 @@ export function buildDiagnosticBrief(compareData, overview) {
   const lines = ["# SwanLab Experiment Brief"]
   const summary = overview && overview.status_summary ? overview.status_summary : null
   if (summary) {
+    const crashes = summary.crashed_count === null
+      ? `recent sample crashes: ${summary.recent_crashed_count}/${summary.recent_sample_size}`
+      : `crashed: ${summary.crashed_count || 0}`
     lines.push(
-      `- Status: ${summary.headline || summary.alert_level || "ok"} (running: ${summary.running_count || 0}, crashed: ${summary.crashed_count || 0})`,
+      `- Status: ${summary.headline || summary.alert_level || "ok"} (running: ${summary.running_count || 0}, ${crashes})`,
     )
   }
   const recent = overview && Array.isArray(overview.recent_runs) ? overview.recent_runs.slice(0, 5) : []

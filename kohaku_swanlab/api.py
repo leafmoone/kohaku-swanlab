@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import csv
+import io
 import time
 from contextlib import asynccontextmanager
 from functools import wraps
@@ -8,7 +10,7 @@ from typing import Annotated, Literal, TypeAlias
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from kohakuterrarium.api.auth.models import User
 from kohakuterrarium.api.ext import get_auth_config, require_user
 from pydantic import BaseModel, ConfigDict, Field
@@ -91,7 +93,7 @@ async def _service(
     try:
         REQUEST.set(uuid4().hex)
         DEADLINE.set(0.0)
-        if request.url.path.endswith("/compare"):
+        if request.url.path.endswith(("/compare", "/compare/export.csv")):
             DEADLINE.set(time.monotonic() + 12)
             return await asyncio.wait_for(
                 offload(open_service, config=True), remaining()
@@ -190,22 +192,37 @@ def compare_query(
         raise _error(exc) from None
 
 
+def _comparison(body: CompareRequest, service: Service) -> dict:
+    return service.json(service.compare(**body.model_dump()))
+
+
 @router.post("/compare")
 @_route
 def compare(body: CompareRequest, service: Reader) -> dict:
-    try:
-        return service.json(
-            service.compare(
-                body.source,
-                body.project,
-                body.run_ids,
-                body.keys,
-                body.max_points,
-                body.x_axis,
+    return _comparison(body, service)
+
+
+@router.post("/compare/export.csv")
+@_route
+def export_csv(body: CompareRequest, service: Reader) -> Response:
+    result = _comparison(body, service)
+    output = io.StringIO(newline="")
+    writer = csv.writer(output)
+    writer.writerow(("run_id", "metric", "step", "time", "value"))
+    for metric, curves in result["curves"].items():
+        for run_id, curve in curves.items():
+            writer.writerows(
+                (run_id, metric, p["step"], p["timestamp"], p["value"])
+                for p in curve["points"]
             )
-        )
-    except SwanLabError as exc:
-        raise _error(exc) from None
+    return Response(
+        output.getvalue(),
+        media_type="text/csv; charset=utf-8",
+        headers={
+            "Content-Disposition": 'attachment; filename="swanlab-compare.csv"',
+            "Cache-Control": "private, no-store",
+        },
+    )
 
 
 @router.get("/samples")

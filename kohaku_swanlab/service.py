@@ -60,8 +60,12 @@ class Service:
 
     @classmethod
     def open(cls, scope):
-        service = cls(scope, load_settings(scope))
-        remember_public(scope, service.settings, service.key, service.key_source)
+        return cls.from_settings(scope, load_settings(scope))
+
+    @classmethod
+    def from_settings(cls, scope: Scope, settings: Settings) -> Service:
+        service = cls(scope, settings)
+        remember_public(scope, settings, service.key, service.key_source, service.identity)
         return service
 
     @cached_property
@@ -71,12 +75,7 @@ class Service:
         )
 
     def cloud(self) -> CloudClient:
-        return CloudClient(
-            self.settings.api_host,
-            self.key,
-            self.scope.scope_key,
-            era=self.settings.credential_era,
-        )
+        return CloudClient(self.identity, self.key, self.scope.scope_key, None)
 
     def json(self, value: dict) -> dict:
         return obj(clean(value, (self.key,)))
@@ -400,10 +399,10 @@ class Service:
             if source == "local":
                 roots = allowed_roots(self.settings, self.scope)
                 all_runs = tuple(
-                    self._hydrate(run, roots)
-                    for run in self.local
-                    if not selected or run.project == selected["id"]
+                    run for run in self.local if not selected or run.project == selected["id"]
                 )
+                latest = sorted(all_runs, key=lambda r: r.updated_at, reverse=True)[:12]
+                sampled = [self._hydrate(run, roots) for run in latest]
             else:
                 subset = [selected] if selected else projects[:3]
                 all_runs = tuple(
@@ -411,6 +410,7 @@ class Service:
                     for p in subset
                     for run in self.runs(source, p["id"], 5, overview=True)
                 )
+                sampled = sorted(all_runs, key=lambda r: r.updated_at, reverse=True)
                 for p in subset:
                     relevant = [run for run in all_runs if run.project == p["id"]]
                     p["alert_count"] = max(
@@ -420,26 +420,24 @@ class Service:
         except SwanLabError:
             trace("overview", "overview", started, outcome="degraded")
             raise
-        runs = sorted(all_runs, key=lambda run: run.updated_at, reverse=True)
-        recent = [_recent(run, source) for run in runs[:12]]
-        running = (
-            sum(p["running_count"] for p in ([selected] if selected else projects))
-            if source == "cloud"
-            else sum(run.state == "running" for run in runs)
-        )
-        crashed = sum(run.state == "crashed" for run in runs)
-        level = worst(_diagnostic(run)["level"] for run in runs)
-        headline = (
-            f"{running} running · {crashed} crashed"
-            if runs or running
-            else "No SwanLab runs found."
-        )
+        recent = [_recent(run, source) for run in sampled[:12]]
+        running = sum(p["running_count"] for p in ([selected] if selected else projects))
+        crashed = sum(run.state == "crashed" for run in all_runs)
+        level = worst(_diagnostic(run)["level"] for run in sampled)
+        if not all_runs and not running:
+            headline = "No SwanLab runs found."
+        elif source == "cloud":
+            headline = f"{running} running · {crashed} crashed in {len(sampled)} recent runs"
+        else:
+            headline = f"{running} running · {crashed} crashed"
         return {
             "projects": projects,
             "recent_runs": recent,
             "status_summary": {
                 "running_count": running,
-                "crashed_count": crashed,
+                "crashed_count": crashed if source == "local" else None,
+                "recent_crashed_count": sum(r.state == "crashed" for r in sampled),
+                "recent_sample_size": len(sampled),
                 "alert_level": level,
                 "headline": headline,
             },
@@ -548,6 +546,8 @@ def empty_overview(headline: str = "No SwanLab runs found.", level: str = "ok") 
         "status_summary": {
             "running_count": 0,
             "crashed_count": 0,
+            "recent_crashed_count": 0,
+            "recent_sample_size": 0,
             "alert_level": level,
             "headline": headline,
         },
