@@ -345,7 +345,7 @@ class CloudClient:
                     family=family,
                 )
             except SwanLabError as exc:
-                if exc.status not in (401, 403):
+                if exc.status != 401:
                     raise
                 with _SESSIONS.lock:
                     cached = _SESSIONS.values.get(self._cache_key)

@@ -156,13 +156,15 @@ def runs(
     view: Literal["full", "list"] = "full",
 ) -> dict:
     try:
-        project_run = run_list_json if view == "list" else run_json
+        project_run, read_runs = (
+            (run_list_json, service.runs)
+            if view == "list"
+            else (run_json, service.full_runs)
+        )
         return service.json(
             {
                 "project": project,
-                "runs": [
-                    project_run(run) for run in service.runs(source, project, limit)
-                ],
+                "runs": [project_run(run) for run in read_runs(source, project, limit)],
             }
         )
     except SwanLabError as exc:

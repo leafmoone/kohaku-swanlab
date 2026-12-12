@@ -560,6 +560,7 @@ def _cursor_holder(namespace, directory, rel):
 _LOCKS = tuple(RLock() for _ in range(16))
 _DISCOVERY = Cache(128)
 _INDEX = Cache(256)
+_SIGNATURES = Cache(256)
 
 
 def _merge_points(old, newer):
@@ -743,8 +744,7 @@ def _read(directory: Path, signature: tuple, namespace: tuple):
     )
 
 
-def _load(candidate: Candidate, namespace: tuple, light=False) -> Run:
-    directory, row = candidate.directory, candidate.row
+def _run_signature(directory: Path, light: bool) -> tuple:
     paths: set[str] = set(
         _CONFIG_NAMES + _META_NAMES + ("train.log", "output.log", "files/output.log")
     )
@@ -766,13 +766,20 @@ def _load(candidate: Candidate, namespace: tuple, light=False) -> Run:
             "scalar",
         ):
             paths.update(_nested(directory, sub))
-    signature = _signature(directory, paths)
+    return _signature(directory, paths)
+
+
+def _load(candidate: Candidate, namespace: tuple, light=False) -> Run:
+    directory, row = candidate.directory, candidate.row
+    signature = _SIGNATURES.get(
+        (namespace, directory, light), 2.5, lambda: _run_signature(directory, light)
+    )
     if light:
         info = {
             "config": _file_document(directory, _CONFIG_NAMES),
             "metadata": _file_document(directory, _META_NAMES),
         }
-        for rel in sorted(paths):
+        for rel, *_ in signature:
             if (
                 rel.endswith((".swanlab", ".swanlog"))
                 and rel != "runs.swanlog"

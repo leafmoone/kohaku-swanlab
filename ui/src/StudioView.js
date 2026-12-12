@@ -38,13 +38,6 @@ const LOG_LIVE_POLL_INTERVAL_MS = 4000
 const RUN_SELECT_DEBOUNCE_MS = 120
 const FRESH_RUNS_CACHE_TTL_MS = 5000
 
-const MetricChart = defineAsyncComponent(() =>
-  import("./MetricChart.js").then((mod) => mod.MetricChart),
-)
-const SampleGallery = defineAsyncComponent(() =>
-  import("./SampleGallery.js").then((mod) => mod.SampleGallery),
-)
-
 function iconRefresh() {
   return h(
     "svg",
@@ -113,6 +106,22 @@ function iconSliders() {
 }
 
 export function createStudioView(store) {
+  const loadInnerModule =
+    store && typeof store.importUiModule === "function"
+      ? store.importUiModule
+      : (_relPath, fallback) => fallback()
+
+  const MetricChart = defineAsyncComponent(() =>
+    loadInnerModule("src/MetricChart.js", () => import("./MetricChart.js")).then(
+      (mod) => mod.MetricChart,
+    ),
+  )
+  const SampleGallery = defineAsyncComponent(() =>
+    loadInnerModule("src/SampleGallery.js", () => import("./SampleGallery.js")).then(
+      (mod) => mod.SampleGallery,
+    ),
+  )
+
   return defineComponent({
     name: "SwanLabStudioView",
     setup() {

@@ -240,7 +240,7 @@ def settings_path(scope: Scope) -> Path:
 def load_settings(scope: Scope) -> Settings:
     path = settings_path(scope)
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload = json.loads(path.read_text(encoding="utf-8-sig"))
     except FileNotFoundError:
         return Settings()
     except (OSError, ValueError):

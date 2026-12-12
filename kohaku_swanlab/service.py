@@ -95,7 +95,7 @@ class Service:
             _PROJECTS.get(
                 (self.namespace, "local", roots),
                 2.5,
-                lambda: self._local_projects(roots),
+                self._local_projects,
             )
         )
         if source == "auto" and self.key:
@@ -115,10 +115,9 @@ class Service:
             )
         return self._details[descriptor.directory]
 
-    def _local_projects(self, roots):
+    def _local_projects(self):
         groups: dict[str, list[Run]] = {}
-        for descriptor in self.local:
-            run = self._hydrate(descriptor, roots)
+        for run in self.local:
             groups.setdefault(run.project, []).append(run)
         return [
             {
@@ -151,11 +150,7 @@ class Service:
         self, source: str, project: str, limit: int, overview: bool = False
     ) -> tuple[Run, ...]:
         if self.source(source) == "local":
-            roots = allowed_roots(self.settings, self.scope)
-            return tuple(
-                self._hydrate(run, roots)
-                for run in [r for r in self.local if r.project == project][:limit]
-            )
+            return tuple(run for run in self.local if run.project == project)[:limit]
         with self.cloud() as cloud:
             project_id, rows = cloud.run_refs(project, limit)
             chunks = (rows[i : i + 10] for i in range(0, len(rows), 10))
@@ -205,6 +200,13 @@ class Service:
                 )
                 for row, summary in described
             )
+
+    def full_runs(self, source: str, project: str, limit: int) -> tuple[Run, ...]:
+        runs = self.runs(source, project, limit)
+        if self.source(source) == "local":
+            roots = allowed_roots(self.settings, self.scope)
+            return tuple(self._hydrate(run, roots) for run in runs)
+        return runs
 
     def selected_runs(
         self,
@@ -411,7 +413,6 @@ class Service:
                 )
                 for p in subset:
                     relevant = [run for run in all_runs if run.project == p["id"]]
-                    p["running_count"] = sum(run.state == "running" for run in relevant)
                     p["alert_count"] = max(
                         p["alert_count"],
                         sum(_diagnostic(run)["level"] != "ok" for run in relevant),
@@ -421,12 +422,16 @@ class Service:
             raise
         runs = sorted(all_runs, key=lambda run: run.updated_at, reverse=True)
         recent = [_recent(run, source) for run in runs[:12]]
-        running = sum(run.state == "running" for run in runs)
+        running = (
+            sum(p["running_count"] for p in ([selected] if selected else projects))
+            if source == "cloud"
+            else sum(run.state == "running" for run in runs)
+        )
         crashed = sum(run.state == "crashed" for run in runs)
         level = worst(_diagnostic(run)["level"] for run in runs)
         headline = (
             f"{running} running · {crashed} crashed"
-            if runs
+            if runs or running
             else "No SwanLab runs found."
         )
         return {

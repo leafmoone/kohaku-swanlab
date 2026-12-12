@@ -132,7 +132,7 @@ class _Reader(BaseTool):
             limit = _bound(args, "limit", 15, 1, 50)
             data = {
                 "project": project,
-                "runs": [run_json(run) for run in service.runs(source, project, limit)],
+                "runs": [run_json(run) for run in service.full_runs(source, project, limit)],
             }
         elif action == "run_detail":
             data = run_json(

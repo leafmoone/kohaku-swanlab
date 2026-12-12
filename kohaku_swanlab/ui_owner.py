@@ -256,11 +256,14 @@ class PackageUI(UIOwnerMixin):
                 if status not in (401, 403)
                 else None,
             }
-            if status in (401, 403):
+            if status == 401:
                 slot.snapshot["settings"] = slot.snapshot["settings"] | {
                     "cloud_username": ""
                 }
-            slot.until = 0 if status in (401, 403) else time.monotonic() + 2
+            if status == 403 and service is not None:
+                slot.until = time.monotonic() + service.settings.poll_interval_sec
+            else:
+                slot.until = 0 if status == 401 else time.monotonic() + 2
             await offload(lambda: trace("owner", "overview", start, outcome="degraded"))
         if self._current(scope, role, key, slot):
             self._emit(scope, slot.snapshot)
@@ -329,7 +332,7 @@ class PackageUI(UIOwnerMixin):
                 if (
                     not args.get("force", True)
                     and time.monotonic() < slot.until
-                    and slot.snapshot["overviewState"] == "ready"
+                    and slot.snapshot["overviewState"] in ("ready", "degraded")
                 ):
                     return slot.snapshot
                 namespace = slot.namespace

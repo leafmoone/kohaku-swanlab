@@ -6,17 +6,21 @@
 import { defineAsyncComponent } from "vue"
 import { defineExtension } from "@kohakuterrarium/ui-sdk"
 
-import { createSwanLabStore, disposeSwanLabStore } from "./src/api.js"
+import { createSwanLabStore, disposeSwanLabStore, importUiModule } from "./src/api.js"
 import { createDockStageOverlay, createStatusBarItem } from "./src/StatusBarItem.js"
 
 export default defineExtension((kt) => {
   const store = createSwanLabStore(kt)
 
   const LazyStudioView = defineAsyncComponent(() =>
-    import("./src/StudioView.js").then((mod) => mod.createStudioView(store)),
+    importUiModule(kt, "src/StudioView.js", () => import("./src/StudioView.js")).then(
+      (mod) => mod.createStudioView(store),
+    ),
   )
   const LazySettingsView = defineAsyncComponent(() =>
-    import("./src/SettingsView.js").then((mod) => mod.createSettingsView(store)),
+    importUiModule(kt, "src/SettingsView.js", () => import("./src/SettingsView.js")).then(
+      (mod) => mod.createSettingsView(store),
+    ),
   )
 
   kt.registerTab("swanlab-studio", LazyStudioView, {})

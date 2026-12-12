@@ -37,6 +37,32 @@ const DEFAULT_OVERVIEW = Object.freeze({
 
 let sharedStore = null
 
+/**
+ * Import an extension UI ES module with fresh asset-token retry on expired URLs.
+ */
+export async function importUiModule(kt, relPath, relativeFallback) {
+  let url = ""
+  if (kt && typeof kt.assetUrl === "function") {
+    try {
+      url = kt.assetUrl(relPath)
+    } catch (_noToken) {
+      url = ""
+    }
+  }
+  if (!url) {
+    return relativeFallback()
+  }
+  try {
+    return await import(/* @vite-ignore */ url)
+  } catch (_first) {
+    if (typeof kt.freshAssetUrl !== "function") {
+      throw _first
+    }
+    const freshUrl = await kt.freshAssetUrl(relPath)
+    return import(/* @vite-ignore */ freshUrl)
+  }
+}
+
 function normalizeSettings(raw) {
   const src = raw && typeof raw === "object" ? raw : {}
   return {
@@ -958,6 +984,7 @@ export function createSwanLabStore(kt) {
     openStudioForRun,
     setAutoPoll,
     schedulePoll,
+    importUiModule: (relPath, relativeFallback) => importUiModule(kt, relPath, relativeFallback),
     dispose,
   }
   sharedStore = instance
