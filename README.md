@@ -10,7 +10,7 @@ Install this repository as a KohakuTerrarium package, then open **SwanLab** in s
 - **Cloud:** Set a SwanLab API key and test the connection. The default API is `https://api.swanlab.cn`. For a self-hosted deployment, enter its API and web origins. Use HTTPS unless accessing a trusted development deployment. Single-user hosts can also use `SWANLAB_API_KEY` for the default cloud origin or a host-specific entry in `.netrc` (`_netrc` on Windows).
 - **Multi-user:** Sign in with KT to use the extension. Preferences and saved credentials are per account; the server's environment and netrc credentials are not shared. The default `./swanlog` is server-shared. Only administrators may configure other origins or roots outside that tree. Settings are saved atomically with owner-only file permissions on POSIX; on Windows, protect the KT profile directory with its user ACL.
 
-Loss spikes, plateaus, overfitting and nonfinite values are heuristic findings, not proof of model failure. Local comparison stats are calculated before downsampling; cloud stats and diagnostics reflect the upstream sample available to this extension. Cloud sample links are temporary.
+Loss spikes, plateaus, overfitting and nonfinite values are heuristic findings, not proof of model failure. Local overview cards hydrate the newest 12 runs while reporting full project running/crashed totals and detecting stale running runs via metric heartbeats; cloud overview reports the server-side `running_count` separately from recent-sample crash counts (`recent_crashed_count` / `recent_sample_size`, with `crashed_count: null`). Studio opens with zero runs selected (comparing up to 6 runs at a time) and supports exporting compared curves as UTF-8 CSV. Local comparison stats are calculated before downsampling; cloud stats and diagnostics reflect the upstream sample available to this extension. Cloud sample links are temporary.
 
 ## Optional agent plugin
 
@@ -25,6 +25,6 @@ Load full usage on demand with `info("swanlab:query")` and `info("swanlab:metric
 
 ## REST API
 
-KT mounts the read-only API under `/api/ext/kohaku-swanlab`: `GET /projects`, `GET /runs`, `POST /compare`, `GET /samples`, `GET /local-media`, and `GET /logs`. The POST comparison route performs no writes. Local media is served only from an authorized run's sample or media directories and supports byte ranges. In the sample endpoint, omitting `step` selects the newest available step for that key.
+KT mounts the read-only API under `/api/ext/kohaku-swanlab`: `GET /projects`, `GET /runs`, `GET /compare`, `POST /compare`, `POST /compare/export.csv`, `GET /samples`, `GET /local-media`, and `GET /logs`. The POST comparison and CSV export routes perform no writes. Local media is served only from an authorized run's sample or media directories and supports byte ranges. In the sample endpoint, omitting `step` selects the newest available step for that key.
 
 MIT license.
