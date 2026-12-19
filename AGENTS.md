@@ -2,11 +2,11 @@
 
 ## 项目入口与职责边界
 - 项目名称：`kohaku-swanlab`（面向 KohakuTerrarium 的零污染 SwanLab 深度学习实验可视化、Sample 步进演化预览与训练异常诊断扩展包）。
-- 核心入口：`kohaku.yaml`（KT 扩展清单：`ui:` + `plugins:` 双槽位）、`kohaku_swanlab/`（后端配置与 API Key 安全存储、本地 `./swanlog` 与云端 OpenAPI 双源只读引擎、LTTB 降采样与数学异常诊断、2 个静态只读工具）、`ui/`（状态栏胶囊、快捷火花线浮窗、多实验曲线对比台、超参 Diff 表、Sample 步进演化画廊、设置面板）。
+- 核心入口：`kohaku.yaml`（KT 扩展清单：`ui:` + `plugins:` 双槽位）、`kohaku_swanlab/`（后端配置与 API Key 安全存储、本地 `./swanlog` 与云端 OpenAPI 双源只读引擎、LTTB 降采样与数学异常诊断、2 个静态只读工具）、`ui/`（状态栏胶囊、快捷火花线浮窗、多实验曲线对比台与 CSV 导出、超参 Diff 表、Sample 步进演化画廊、设置面板）。
 - 团队协作分工：
-  - 主控代理（`kt-skin-2`）：需求架构、跨端契约协调、只读审查与真机集成验收。
-  - 后端代理（`kt-cu-Back-end`）：唯一负责 `kohaku_swanlab/`、`pyproject.toml`、`kohaku.yaml`、`README.md` 及后端实测验证。
-  - 前端代理（`kt-front-end`）：唯一负责 `ui/`（`index.js`、`style.css`、`src/**`、`i18n/{en,zh-CN,zh-TW}.json`）及前端验证。
+  - 主控代理：需求架构、跨端契约协调、只读审查与真机集成验收。
+  - 后端代理：唯一负责 `kohaku_swanlab/`、`pyproject.toml`、`kohaku.yaml`、`README.md` 及后端实测验证。
+  - 前端代理：唯一负责 `ui/`（`index.js`、`style.css`、`src/**`、`i18n/{en,zh-CN,zh-TW}.json`）及前端验证。
 
 ## 执行与交付约定
 - 代码注释仅使用 English；优先纯函数与清晰结构化不可变类型（KT 框架 `BasePlugin`/`BaseTool`/`UIOwnerMixin`/FastAPI 协议要求的接口签名除外）；禁止静默吞错与明文回显 API Key。
